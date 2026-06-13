@@ -52,9 +52,60 @@ async def lifespan(app: FastAPI):
     logger.info("=" * 50)
     logger.info("Unify Collector API v1.0.0 启动中...")
     logger.info("数据目录: %s", DATA_DIR)
+
+    # 启动保活巡检引擎
+    patrol_engine = None
+    try:
+        from app.core.account.patrol import PatrolEngine
+        patrol_engine = PatrolEngine(interval_seconds=600)  # 10分钟巡检一次
+
+        # 注册所有可用平台的保活策略
+        try:
+            from platforms.douyin.keepalive import DouyinKeepAlive
+            patrol_engine.register_strategy(DouyinKeepAlive())
+        except Exception as e:
+            logger.warning("抖音保活策略加载失败: %s", e)
+
+        try:
+            from platforms.bilibili.keepalive import BilibiliKeepAlive
+            patrol_engine.register_strategy(BilibiliKeepAlive())
+        except Exception as e:
+            logger.warning("B站保活策略加载失败: %s", e)
+
+        try:
+            from platforms.kuaishou.keepalive import KuaishouKeepAlive
+            patrol_engine.register_strategy(KuaishouKeepAlive())
+        except Exception as e:
+            logger.warning("快手保活策略加载失败: %s", e)
+
+        try:
+            from platforms.douyin_live.keepalive import DouyinLiveKeepAlive
+            patrol_engine.register_strategy(DouyinLiveKeepAlive())
+        except Exception as e:
+            logger.warning("抖音直播保活策略加载失败: %s", e)
+
+        try:
+            from platforms.wechat_channels.keepalive import WechatChannelsKeepAlive
+            patrol_engine.register_strategy(WechatChannelsKeepAlive())
+        except Exception as e:
+            logger.warning("视频号保活策略加载失败: %s", e)
+
+        try:
+            from platforms.wechat_mp.keepalive import WechatMpKeepAlive
+            patrol_engine.register_strategy(WechatMpKeepAlive())
+        except Exception as e:
+            logger.warning("公众号保活策略加载失败: %s", e)
+
+        await patrol_engine.start()
+    except Exception as e:
+        logger.warning("保活引擎启动失败: %s", e)
+
     logger.info("服务就绪, 监听 %s:%d", settings.HOST, settings.PORT)
     logger.info("=" * 50)
     yield
+    # 关闭保活引擎
+    if patrol_engine:
+        await patrol_engine.stop()
     logger.info("服务已关闭")
 
 
