@@ -17,9 +17,11 @@ from app.core.guardian import Guardian
 
 logger = logging.getLogger("collector.wechat_channels")
 
-_SDK_PATH = str(settings.WX_SDK_PATH) if settings.WX_SDK_PATH else str(Path(__file__).resolve().parent.parent.parent / "libs" / "wx_video_sdk")
-if _SDK_PATH not in sys.path:
-    sys.path.insert(0, _SDK_PATH)
+# SDK package is at libs/wx_video_sdk/__init__.py, so sys.path needs libs/
+_SDK_PARENT = str(Path(__file__).resolve().parent.parent.parent / "libs")
+if _SDK_PARENT not in sys.path:
+    sys.path.insert(0, _SDK_PARENT)
+_SDK_PATH = _SDK_PARENT + "/wx_video_sdk"
 
 try:
     from wx_video_sdk import WXVideoClient
