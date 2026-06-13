@@ -17,10 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from scraper.wechat_mp_core import (
-    collect_single_article,
+from .scraper import (  # type: ignore[attr-defined]
     read_session,
     safe_text,
     wechat_public_request,
@@ -243,7 +240,7 @@ def download_article(
     # 直接使用 curl_cffi 获取，不走 collect_single_article（避免 Playwright 冲突）
     cookie = safe_text(session.get("cookie", ""))
     try:
-        from scraper.wechat_mp_core import fetch_article_html_via_curl_cffi, parse_wechat_article_html, normalize_content_blocks
+        from .scraper import fetch_article_html_via_curl_cffi, parse_wechat_article_html, normalize_content_blocks  # type: ignore[attr-defined]
         html = fetch_article_html_via_curl_cffi(url, cookie=cookie)
         article = parse_wechat_article_html(html, url)
         if article.get("content_text") or article.get("content_blocks"):

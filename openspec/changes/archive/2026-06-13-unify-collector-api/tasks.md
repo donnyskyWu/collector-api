@@ -13,7 +13,7 @@
 - [x] 2.2 `app/core/store.py`：JsonStore（文件锁+原子写）+ SqliteStore
 - [x] 2.3 `app/core/security.py`：APIAuthMiddleware（Bearer Token + X-App-Id）
 - [x] 2.4 `app/core/middleware.py`：请求日志 + API 统计 + request_id 注入
-- [x] 2.5 `app/core/response.py`：统一响应包装 `{code,message,data,request_id,timestamp}`
+
 - [x] 2.6 `app/core/exceptions.py`：全局异常处理 + 错误码映射（40001~40008）
 - [x] 2.7 `app/models/common.py`：ApiResponse / 分页模型（游标 + Offset）
 - [x] 2.8 共享层单元测试
