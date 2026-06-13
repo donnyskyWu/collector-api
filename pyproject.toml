@@ -1,0 +1,19 @@
+[project]
+name = "unify-collector-api"
+version = "1.0.0"
+description = "自媒体运营数据分析平台 - 统一采集 API 服务"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "requests>=2.32.0",
+    "curl_cffi>=0.11.0",
+    "httpx>=0.28.0",
+    "playwright>=1.49.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
