@@ -1,0 +1,17 @@
+workflow: full
+phase: design
+build_mode: null
+build_pause: null
+isolation: null
+verify_mode: null
+base_ref: null
+design_doc: docs/superpowers/specs/2026-06-13-unify-collector-api-design.md
+plan: null
+verify_result: pending
+verification_report: null
+branch_status: pending
+created_at: 2026-06-13
+verified_at: null
+archived: false
+handoff_context: openspec/changes/unify-collector-api/.comet/handoff/design-context.json
+handoff_hash: 055813dde54d55824111d22dd6ec8e2f9e2d12a63bfed81292c927179d113d7f

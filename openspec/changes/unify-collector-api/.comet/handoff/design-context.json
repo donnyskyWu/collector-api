@@ -1,0 +1,22 @@
+{
+  "change": "unify-collector-api",
+  "phase": "design",
+  "mode": "compact",
+  "canonical_spec": "openspec",
+  "generated_by": "comet-handoff.sh",
+  "context_hash": "055813dde54d55824111d22dd6ec8e2f9e2d12a63bfed81292c927179d113d7f",
+  "files": [
+    { "path": "openspec/changes/unify-collector-api/proposal.md", "sha256": "8ee517fc68f2704370739077ddba883f4868aee4527381e337e93e525d6a837c" },
+    { "path": "openspec/changes/unify-collector-api/design.md", "sha256": "d0b51f38b6ed1e1ae05c70b16c39618d2f6800c3eabd312d9c8598d3cef3f357" },
+    { "path": "openspec/changes/unify-collector-api/tasks.md", "sha256": "f079b3f65d09da0d62a4cb7a67901f6f13b4786cb5df7189674ef19987f17de5" },
+    { "path": "openspec/changes/unify-collector-api/specs/account-management/spec.md", "sha256": "64b2fe6621f7c8264e55098012058c6f145b09bed59035e2799b9a64d5e20b8e" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-bilibili/spec.md", "sha256": "fe009680b459edf6b2b12db4649c543bf546e911adf0b204e6d8d2356c4fb3d6" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-douyin-live/spec.md", "sha256": "ba9fc37d84b0711128a7de9c803c8b13ed6d63a75cc08bdfcf60e3ba148ddbe8" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-douyin/spec.md", "sha256": "25421542f269da82e9f1c707f63ded95cb87591a9c6b1d9fbf9fd6b7329009d7" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-kuaishou/spec.md", "sha256": "285f35dd7b66d60d2f408d1d14215bfbb258404ab77c6f4f0ba80893f71b0535" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-wechat-channels/spec.md", "sha256": "68a010d787b10f93a189d44bfb0a67d3835203c6c04c3b5b3025ee6f7f8f9573" },
+    { "path": "openspec/changes/unify-collector-api/specs/platform-wechat-mp/spec.md", "sha256": "449259e1f790cb40e7cb2b911377201e86004478e7db06079c007cb5a2115c4d" },
+    { "path": "openspec/changes/unify-collector-api/specs/shared-infrastructure/spec.md", "sha256": "0e47a4381324aac4470597439b467eb3d233fb0b96be65f182d96c04c13ae0cd" },
+    { "path": "openspec/changes/unify-collector-api/specs/unified-routing/spec.md", "sha256": "62b2934bb7d604ae23c57f169b26099ab214c5ed75e2c563b30e9163719f63b7" }
+  ]
+}
