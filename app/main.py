@@ -1,0 +1,118 @@
+from __future__ import annotations
+import logging
+import sys
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.config import settings, DATA_DIR
+from app.core.exceptions import ApiError
+from app.core.middleware import RequestIdMiddleware, RequestLogMiddleware
+from app.core.security import APIAuthMiddleware
+from app.models.common import ApiResponse
+from app.router import root_router
+
+# ── 日志 ──
+log_level = getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO)
+logging.basicConfig(
+    level=log_level,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("collector")
+
+# 文件日志
+try:
+    from logging.handlers import TimedRotatingFileHandler
+    log_dir = DATA_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    fh = TimedRotatingFileHandler(log_dir / "api.log", when="midnight", backupCount=7, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.getLogger().addHandler(fh)
+except Exception:
+    pass
+
+
+# ── OK 响应工厂 ──
+def _ok(data=None, request_id="", message="success"):
+    import time
+    return {"code": 0, "message": message, "data": data,
+            "request_id": request_id, "timestamp": int(time.time() * 1000)}
+
+
+# ── lifespan ──
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("=" * 50)
+    logger.info("Unify Collector API v1.0.0 启动中...")
+    logger.info("数据目录: %s", DATA_DIR)
+    logger.info("服务就绪, 监听 %s:%d", settings.HOST, settings.PORT)
+    logger.info("=" * 50)
+    yield
+    logger.info("服务已关闭")
+
+
+# ── FastAPI 应用 ──
+app = FastAPI(
+    title="自媒体运营数据分析平台 API",
+    description="统一采集 REST API — 微信公众号/视频号/抖音/抖音直播/B站/快手",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(RequestIdMiddleware)
+app.add_middleware(RequestLogMiddleware)
+app.add_middleware(APIAuthMiddleware)
+
+app.include_router(root_router)
+
+
+# ── 全局异常处理 ──
+@app.exception_handler(ApiError)
+async def handle_api_error(request: Request, exc: ApiError):
+    import time
+    rid = getattr(request.state, "request_id", "")
+    body = {
+        "code": exc.code,
+        "message": exc.message,
+        "data": None,
+        "request_id": rid,
+        "timestamp": int(time.time() * 1000),
+    }
+    return JSONResponse(status_code=exc.http_status, content=body)
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected(request: Request, exc: Exception):
+    import time
+    logger.error("未捕获异常: %s %s -> %s", request.method, request.url.path, exc, exc_info=True)
+    rid = getattr(request.state, "request_id", "")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "code": 40006, "message": f"服务器内部错误: {exc}",
+            "data": None, "request_id": rid, "timestamp": int(time.time() * 1000),
+        },
+    )
+
+
+# ── 根路径与健康检查 ──
+@app.get("/")
+async def root():
+    return {"service": "Unify Collector API", "version": "1.0.0", "docs": "/docs"}
+
+
+@app.get("/api/health")
+async def health():
+    return _ok(data={"status": "ok", "version": "1.0.0"})
+
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", host=settings.HOST, port=settings.PORT, reload=True)
