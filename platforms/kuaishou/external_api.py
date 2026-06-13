@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+快手外部数据采集工具
+
+对齐文档：《自媒体运营数据分析平台 — API 接口规范文档 v1.0》
+
+接口清单：
+  1. parse-url   → GET /external/kuaishou/parse-video
+  2. video-download → GET /external/kuaishou/video-download
+  3. user-works  → GET /external/kuaishou/user-videos
+  4. search      → GET /external/kuaishou/search-video
+
+用法：
+  export KUAI_SHOU_COOKIE="kpf=PC_WEB; ..."
+  python3 kuaishou_api.py parse-url "https://www.kuaishou.com/f/xxx"
+  python3 kuaishou_api.py video-download "https://www.kuaishou.com/f/xxx" [sd|hd|original]
+  python3 kuaishou_api.py user-works <userEid>
+  python3 kuaishou_api.py search <关键词> [页码]
+"""
+
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, quote
+from uuid import uuid4
+
+import httpx
+
+PC_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/140.0.0.0 Safari/537.36"
+)
+APP_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/16.6 Mobile/15E148 Safari/604.1"
+)
+DOMAIN_WWW = "https://www.kuaishou.com"
+COOKIE = os.environ.get("KUAI_SHOU_COOKIE", "")
+
+# ── 统一响应壳 ────────────────────────────────────────────
+
+
+def _ok(data: dict) -> dict:
+    return {
+        "code": 0,
+        "message": "success",
+        "data": data,
+        "request_id": f"req_{uuid4().hex[:12]}",
+        "timestamp": int(datetime.now().timestamp() * 1000),
+    }
+
+
+def _err(code: int, msg: str) -> dict:
+    return {
+        "code": code,
+        "message": msg,
+        "data": None,
+        "request_id": f"req_{uuid4().hex[:12]}",
+        "timestamp": int(datetime.now().timestamp() * 1000),
+    }
+
+
+# ── 字段转换 ──────────────────────────────────────────────
+
+
+def _num(v):
+    """处理 "1.1万" 这类字符串数字"""
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, str):
+        v = v.replace(",", "")
+        if "万" in v:
+            return int(float(v.replace("万", "")) * 10000)
+        try:
+            return int(v)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _safe_get(d: dict, *keys, default=""):
+    for k in keys:
+        if isinstance(d, dict) and k in d:
+            d = d[k]
+        else:
+            return default
+    return d or default
+
+
+def _ts_to_str(ts_ms: int) -> str:
+    """毫秒时间戳 → '2026-05-14 10:00:00'"""
+    if not ts_ms:
+        return ""
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _extract_video_url(photo: dict) -> str:
+    """从 photo 中优先提取无水印 MP4 下载地址"""
+    mv = photo.get("mainMvUrls") or []
+    if mv:
+        return mv[0].get("url", "")
+    u = photo.get("mp4Url", "")
+    if u:
+        return u
+    pu = photo.get("photoUrls") or []
+    if pu:
+        first = pu[0]
+        return first.get("url", "") if isinstance(first, dict) else str(first)
+    mf = photo.get("manifestH265") or photo.get("manifest", {})
+    ads = mf.get("adaptationSet") or []
+    if ads:
+        reps = ads[0].get("representation") or []
+        if reps:
+            return reps[0].get("url", "")
+    return ""
+
+
+def _to_parse_video(photo: dict) -> dict:
+    """对齐文档 3.1.1 解析快手视频 的响应格式"""
+    pid = photo.get("photoId") or photo.get("id", "")
+    covers = photo.get("coverUrls") or []
+    cover_url = covers[0].get("url", "") if covers else photo.get("coverUrl", "")
+    heads = photo.get("headUrls") or []
+    head_url = heads[0].get("url", "") if heads else ""
+    music = photo.get("soundTrack") or photo.get("music", {})
+    duration_ms = photo.get("duration", 0)
+
+    is_atlas = photo.get("photoType") in ("VERTICAL_ATLAS", "HORIZONTAL_ATLAS")
+    images = []
+    if is_atlas:
+        atlas = photo.get("ext_params", {}).get("atlas", {})
+        cdn_list = atlas.get("cdn", [])
+        if cdn_list:
+            images = [f"https://{cdn_list[0]}/{p}" for p in atlas.get("list", [])]
+
+    return {
+        "photo_id": pid,
+        "title": photo.get("caption", ""),
+        "description": photo.get("caption", ""),
+        "author": {
+            "uid": photo.get("userEid", ""),
+            "name": photo.get("userName", ""),
+            "avatar": head_url,
+        },
+        "publish_time": _ts_to_str(photo.get("timestamp", 0)),
+        "video_url": _extract_video_url(photo),
+        "cover_url": cover_url,
+        "duration": duration_ms // 1000,
+        "music_title": music.get("name", ""),
+        "music_url": "",
+        "play_count": _num(photo.get("viewCount", 0)),
+        "like_count": _num(photo.get("likeCount", 0)),
+        "share_count": _num(photo.get("shareCount", 0)),
+        "comment_count": _num(photo.get("commentCount", 0)),
+        "collect_count": _num(
+            photo.get("collectCount") or photo.get("collectionCount", 0)
+        ),
+        "stat_date": _today(),
+        "is_atlas": is_atlas,
+        "images": images,
+    }
+
+
+def _to_search_video(feed: dict) -> dict:
+    """对齐文档 3.1.3 关键字搜索 的响应格式"""
+    photo = feed.get("photo") or {}
+    pid = photo.get("id", "")
+    covers = photo.get("coverUrls") or []
+    cover_url = covers[0].get("url", "") if covers else photo.get("coverUrl", "")
+    duration_ms = photo.get("duration", 0)
+
+    return {
+        "photo_id": pid,
+        "title": photo.get("caption", ""),
+        "description": photo.get("caption", ""),
+        "author_name": "",
+        "author_id": "",
+        "publish_time": _ts_to_str(photo.get("timestamp", 0)),
+        "video_url": _extract_video_url(photo),
+        "cover_url": cover_url,
+        "duration": duration_ms // 1000,
+        "like_count": _num(photo.get("likeCount", 0)),
+        "comment_count": _num(photo.get("commentCount", 0)),
+    }
+
+
+def _to_user_video(feed: dict) -> dict:
+    """对齐文档 3.1.4 获取快手用户作品列表 的响应格式"""
+    photo = feed.get("photo") or {}
+    author = feed.get("author") or {}
+    pid = photo.get("id", "")
+    covers = photo.get("coverUrls") or []
+    cover_url = covers[0].get("url", "") if covers else photo.get("coverUrl", "")
+    duration_ms = photo.get("duration", 0)
+
+    return {
+        "photo_id": pid,
+        "title": photo.get("caption", ""),
+        "description": photo.get("caption", ""),
+        "author_name": author.get("name", ""),
+        "author_id": author.get("id", ""),
+        "publish_time": _ts_to_str(photo.get("timestamp", 0)),
+        "video_url": _extract_video_url(photo),
+        "cover_url": cover_url,
+        "duration": duration_ms // 1000,
+        "play_count": _num(photo.get("viewCount", 0)),
+        "like_count": _num(photo.get("likeCount", 0)),
+        "comment_count": _num(photo.get("commentCount", 0)),
+    }
+
+
+# ── 1. parse-url ──────────────────────────────────────────
+# 对应: GET /external/kuaishou/parse-video
+
+
+async def parse_from_share_url(share_url: str) -> dict:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15) as client:
+        r1 = await client.get(
+            share_url,
+            headers={"User-Agent": APP_UA, "Referer": "https://v.kuaishou.com/"},
+        )
+        loc = r1.headers.get("location", "")
+        if not loc:
+            return _err(40004, "无法从分享链接获取重定向地址")
+        if not loc.startswith("http"):
+            loc = f"{DOMAIN_WWW}{loc}"
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+        r2 = await client.get(
+            loc,
+            headers={"User-Agent": APP_UA, "Referer": "https://v.kuaishou.com/"},
+        )
+
+    m = re.search(r"window\.INIT_STATE\s*=\s*(.*?)</script>", r2.text)
+    if not m:
+        return _err(40006, "HTML 中未找到 INIT_STATE")
+    try:
+        data = json.loads(m.group(1).strip())
+    except json.JSONDecodeError:
+        return _err(40006, "INIT_STATE JSON 解析失败")
+
+    for v in data.values():
+        if isinstance(v, dict) and v.get("result") == 1 and "photo" in v:
+            return _ok(_to_parse_video(v["photo"]))
+    return _err(40004, "INIT_STATE 中未找到有效的 photo 数据")
+
+
+# ── 2. user-works ─────────────────────────────────────────
+# 对应: GET /external/kuaishou/user-videos
+
+
+async def get_user_works(user_id: str, cursor: str = "", max_pages: int = 5) -> dict:
+    if not COOKIE:
+        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量")
+
+    h = {
+        "User-Agent": PC_UA, "Content-Type": "application/json",
+        "Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9",
+        "Origin": DOMAIN_WWW,
+        "Referer": f"{DOMAIN_WWW}/new-reco?source=NewReco", "Cookie": COOKIE,
+    }
+    all_videos = []
+    async with httpx.AsyncClient(timeout=15) as client:
+        for _ in range(max_pages):
+            r = await client.post(
+                f"{DOMAIN_WWW}/rest/v/profile/feed", headers=h,
+                json={"user_id": user_id, "pcursor": cursor, "page": "profile"},
+            )
+            r.raise_for_status()
+            d = r.json()
+            if d.get("result") != 1:
+                return _err(40006, f"API 返回 result={d.get('result')}")
+            feeds = d.get("feeds", [])
+            if not feeds:
+                break
+            for f in feeds:
+                all_videos.append(_to_user_video(f))
+            cursor = d.get("pcursor", "")
+            if not cursor or cursor == "no_more":
+                break
+            time.sleep(0.5)
+
+    return _ok({
+        "total": len(all_videos),
+        "cursor": cursor,
+        "videos": all_videos,
+    })
+
+
+# ── 3. search ─────────────────────────────────────────────
+# 对应: GET /external/kuaishou/search-video
+
+
+async def search(keyword: str, page: str = "1") -> dict:
+    if not COOKIE:
+        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量")
+
+    h = {
+        "User-Agent": PC_UA, "Content-Type": "application/json",
+        "Accept": "application/json", "Origin": DOMAIN_WWW,
+        "Referer": f"{DOMAIN_WWW}/search/vision?searchKey={quote(keyword)}",
+        "Cookie": COOKIE,
+    }
+    gql = """
+    query Search($kw: String!, $pg: String!) {
+      visionSearchPhoto(keyword: $kw, page: $pg) {
+        result
+        feeds {
+          photo {
+            __typename
+            ... on PhotoEntity {
+              id caption viewCount likeCount
+              coverUrl photoUrls { url } timestamp duration
+            }
+            ... on recoPhotoEntity {
+              id caption viewCount likeCount coverUrl
+            }
+          }
+        }
+        pcursor
+      }
+    }
+    """
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.post(
+            f"{DOMAIN_WWW}/graphql", headers=h,
+            json={"query": gql, "variables": {"kw": keyword, "pg": page}},
+        )
+    r.raise_for_status()
+    d = r.json()
+
+    if "errors" in d:
+        msg = d["errors"][0].get("message", str(d["errors"][0]))
+        return _err(40006, msg)
+
+    raw = d.get("data", {}).get("visionSearchPhoto", {})
+    feeds = raw.get("feeds", [])
+    cursor = raw.get("pcursor", "") or ""
+    videos = [_to_search_video(f) for f in feeds]
+
+    return _ok({
+        "total": len(videos),
+        "cursor": cursor,
+        "videos": videos,
+    })
+
+
+# ── 4. video-download ─────────────────────────────────────
+# 对应: GET /external/kuaishou/video-download
+
+
+async def _get_file_size(url: str) -> int:
+    """通过 HEAD 请求获取文件大小（字节）"""
+    try:
+        async with httpx.AsyncClient(timeout=5) as c:
+            r = await c.head(url, headers={"User-Agent": PC_UA})
+            if r.status_code == 200:
+                return int(r.headers.get("Content-Length", 0))
+    except Exception:
+        pass
+    return 0
+
+
+async def video_download(video_url: str, quality: str = "hd") -> dict:
+    """
+    获取无水印视频下载地址（独立端点）。
+    对齐文档 3.2.2 格式。
+    """
+    if not video_url:
+        return _err(40001, "参数错误: video_url 不能为空")
+
+    if quality not in ("sd", "hd", "original"):
+        return _err(40001, "参数错误: quality 必须是 sd/hd/original")
+
+    parsed = await parse_from_share_url(video_url)
+    if parsed["code"] != 0:
+        return parsed
+
+    photo = parsed["data"]
+    if not photo.get("video_url"):
+        return _err(40004, "未找到视频下载地址")
+
+    download_url = photo["video_url"]
+    file_size = await _get_file_size(download_url)
+    duration = photo.get("duration", 0)
+    photo_id = photo.get("photo_id", "")
+    expires_at = datetime.fromtimestamp(
+        datetime.now().timestamp() + 3600,
+        tz=timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return _ok({
+        "photo_id": photo_id,
+        "download_url": download_url,
+        "download_url_hd": download_url,
+        "file_size": file_size,
+        "duration": duration,
+        "resolution": "",
+        "format": "mp4",
+        "expires_at": expires_at,
+    })
+
+
+# ── CLI ───────────────────────────────────────────────────
+
+
+def _main():
+    if not COOKIE:
+        print("⚠️  未设置 KUAI_SHOU_COOKIE，user-works 和 search 需要 Cookie\n")
+
+    if len(sys.argv) < 3:
+        print("用法:")
+        print("  python3 kuaishou_api.py parse-url <分享链接>")
+        print("  python3 kuaishou_api.py video-download <分享链接> [sd|hd|original]")
+        print("  python3 kuaishou_api.py user-works <userEid>")
+        print("  python3 kuaishou_api.py search <关键词> [页码]")
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    match cmd:
+        case "parse-url":
+            result = asyncio.run(parse_from_share_url(sys.argv[2]))
+        case "video-download":
+            q = sys.argv[3] if len(sys.argv) > 3 else "hd"
+            result = asyncio.run(video_download(sys.argv[2], q))
+        case "user-works":
+            result = asyncio.run(get_user_works(sys.argv[2]))
+        case "search":
+            page = sys.argv[3] if len(sys.argv) > 3 else "1"
+            result = asyncio.run(search(sys.argv[2], page))
+        case _:
+            print(f"未知命令: {cmd}")
+            sys.exit(1)
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    _main()
