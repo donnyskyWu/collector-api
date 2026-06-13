@@ -5,23 +5,19 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import json
-from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any, Optional
 
-from app.config import SDK_PATH, settings
-from app.store import get_account, update_account
-from service.fingerprints import fingerprint_manager
-from service.guardian import guardian
-from service.throttler import throttler
+from app.config import settings
+from app.core.account.registry import get_registry
+from app.core.guardian import Guardian
 
-logger = logging.getLogger("wechat-video-api.wechat_client")
+logger = logging.getLogger("collector.wechat_channels")
 
-_SDK_PATH = str(SDK_PATH.resolve())
+_SDK_PATH = str(settings.WX_SDK_PATH) if settings.WX_SDK_PATH else str(Path(__file__).resolve().parent.parent.parent / "libs" / "wx_video_sdk")
 if _SDK_PATH not in sys.path:
     sys.path.insert(0, _SDK_PATH)
 
@@ -40,7 +36,14 @@ except ImportError as e:
     WxAPIError = Exception  # type: ignore
     WxNetworkError = Exception  # type: ignore
     CacheHandler = None  # type: ignore
-    from wx_video_sdk.utils import parse_timestamp
+
+    # 当 SDK 不可用时提供占位函数
+    def parse_timestamp(ts):
+        import datetime
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
+
+
+_channels_guardian = Guardian(account_rate_max=10, global_rate_max=50)
 
 
 class ClientError(Exception):
@@ -84,14 +87,20 @@ class _ManagedClient:
             if self._client is not None:
                 return self._client
             self._client = self._create_client()
-            account = get_account(self.account_id)
+            registry = get_registry()
+            account = registry.get(self.account_id)
             if account:
                 self._apply_cookie_from_store(account)
                 self._apply_auth_from_store(account)
             return self._client
 
     def _apply_cookie_from_store(self, account: dict) -> None:
-        cookie_str = account.get("cookie", "")
+        cred_str = account.get("credential", "{}")
+        try:
+            cred = json.loads(cred_str) if isinstance(cred_str, str) else cred_str
+        except (json.JSONDecodeError, TypeError):
+            cred = {}
+        cookie_str = cred.get("cookie", "")
         if cookie_str and self._client:
             cookie_dict = {}
             for part in cookie_str.split("; "):
@@ -103,7 +112,12 @@ class _ManagedClient:
     def _apply_auth_from_store(self, account: dict) -> None:
         if not self._client:
             return
-        self._client.finder_username = account.get("finder_username", "")
+        identity_str = account.get("identity", "{}")
+        try:
+            identity = json.loads(identity_str) if isinstance(identity_str, str) else identity_str
+        except (json.JSONDecodeError, TypeError):
+            identity = {}
+        self._client.finder_username = identity.get("finder_username", account.get("finder_username", ""))
         self._client.nick_name = account.get("nickname", "")
         try:
             if self._client.cache_handler:
@@ -149,37 +163,15 @@ class _ManagedClient:
             return False
 
     def _apply_fingerprint(self) -> None:
-        fp = fingerprint_manager.get()
-        client = self._client
-        if client and hasattr(client, 'session'):
-            sess = getattr(client, 'session', None)
-            if sess:
-                sess.headers.update({
-                    "User-Agent": fp["user_agent"],
-                    "Accept-Language": fp["accept_language"],
-                })
+        """指纹管理 — 当前跳过，后续可接入"""
+        pass
 
     def _apply_proxy(self) -> None:
-        account = get_account(self.account_id)
-        if not account:
-            return
-        proxy_id = account.get("proxy_id")
-        if proxy_id:
-            from app.store import get_proxy
-            proxy = get_proxy(proxy_id)
-            if proxy and self._client and hasattr(self._client, 'session'):
-                proxy_url = f"{proxy['protocol']}://"
-                if proxy.get("username"):
-                    proxy_url += f"{proxy['username']}:{proxy['password']}@"
-                proxy_url += f"{proxy['host']}:{proxy['port']}"
-                sess = getattr(self._client, 'session', None)
-                if sess:
-                    sess.proxies = {"http": proxy_url, "https": proxy_url}
+        """代理管理 — 当前跳过，后续可接入"""
+        pass
 
     def _call(self, method: str, *args, **kwargs) -> Any:
-        if not throttler.check_account(self.account_id):
-            raise ClientError(f"账号 {self.account_id} 请求过于频繁，请稍后重试")
-        if guardian.is_broken(self.account_id):
+        if _channels_guardian.is_broken(self.account_id):
             raise ClientError(f"账号 {self.account_id} 处于熔断状态")
 
         client = self._ensure_client()
@@ -188,18 +180,20 @@ class _ManagedClient:
 
         try:
             result = getattr(client, method)(*args, **kwargs)
-            guardian.record_success(self.account_id)
-            update_account(self.account_id, last_used_at=_now_iso())
+            _channels_guardian.record_success(self.account_id)
+            registry = get_registry()
+            registry.touch(self.account_id)
             return result
         except WxAuthError as e:
             logger.error("账号 %s 认证过期: %s", self.account_id, e)
-            update_account(self.account_id, status="auth_expired")
+            registry = get_registry()
+            registry.mark_expired(self.account_id)
             raise ClientError(f"认证过期: {e}")
         except (WxAPIError, WxNetworkError) as e:
-            guardian.record_failure(self.account_id)
+            _channels_guardian.record_failure(self.account_id)
             raise ClientError(f"API 调用失败: {e}")
         except Exception as e:
-            guardian.record_failure(self.account_id)
+            _channels_guardian.record_failure(self.account_id)
             raise ClientError(f"未知错误: {e}")
 
     def get_video_list(self, page_size: int = 20) -> list[dict]:

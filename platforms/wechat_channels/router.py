@@ -5,7 +5,9 @@ import logging
 import time as time_module
 from fastapi import APIRouter, HTTPException, Query
 
-from app.core.exceptions import UpstreamError
+from app.core.exceptions import UpstreamError, RestrictedError
+from app.core.account.registry import get_registry
+from .client import client_pool, _video_to_item, _comment_to_item, ClientError
 
 logger = logging.getLogger("collector.wechat_channels")
 internal_router = APIRouter(prefix="/api/v1/internal/wechat-channels", tags=["视频号"])
@@ -19,32 +21,31 @@ def _ok(data=None, message="success"):
     return {"code": 0, "message": message, "data": data, "request_id": "", "timestamp": _now_ms()}
 
 
+def _get_client(account_id: str):
+    """获取受管理的 SDK 客户端"""
+    info = get_registry().get(account_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    return client_pool.get(account_id)
+
+
 # ─── 粉丝统计 (文档 2.2.1) ───
 
 @internal_router.get("/follower-stats")
-async def follower_stats(
-    account_id: str = Query(..., description="账号ID"),
-):
-    """获取视频号粉丝统计"""
+async def follower_stats(account_id: str = Query(..., description="账号ID")):
+    """获取视频号粉丝统计 — 从直播总数据中提取"""
     try:
-        from app.core.account.registry import get_registry
-        reg = get_registry()
-        info = reg.get(account_id)
-        if not info:
-            raise HTTPException(status_code=404, detail="账号不存在")
-        # 尝试从 SDK 获取
+        client = _get_client(account_id)
+        data = client.get_live_total_data()
         return _ok(data={
-            "total_followers": 0,
-            "new_followers_today": 0,
-            "unfollowed_today": 0,
-            "net_growth_today": 0,
+            "total_followers": data.get("total_fans", 0),
+            "new_followers_today": data.get("new_follow", 0),
+            "unfollowed_today": data.get("unfollow", 0),
+            "net_growth_today": data.get("net_follow", 0),
             "stat_date": "",
-            "_note": "视频号粉丝统计需接通 SDK，当前返回占位数据",
         })
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise UpstreamError(f"视频号粉丝统计失败: {e}")
+    except ClientError as e:
+        raise UpstreamError(str(e))
 
 
 # ─── 粉丝列表 (文档 2.2.2) ───
@@ -55,9 +56,8 @@ async def follower_list(
     cursor: str = Query("", description="分页游标"),
     page_size: int = Query(20, description="每页数量"),
 ):
-    """获取视频号粉丝列表"""
-    from app.core.exceptions import RestrictedError
-    raise RestrictedError("视频号粉丝列表依赖官方接口，当前未接入")
+    """获取视频号粉丝列表 — 视频号助手暂不提供粉丝列表 API"""
+    raise RestrictedError("视频号粉丝列表接口暂不支持，视频号助手不提供粉丝详情 API")
 
 
 # ─── 视频列表 (文档 2.2.3) ───
@@ -70,21 +70,17 @@ async def video_list(
 ):
     """获取视频号短视频列表"""
     try:
-        from app.core.account.registry import get_registry
-        reg = get_registry()
-        info = reg.get(account_id)
-        if not info:
-            raise HTTPException(status_code=404, detail="账号不存在")
+        client = _get_client(account_id)
+        videos = client.get_video_list(page_size=page_size)
+        items = [_video_to_item(v) for v in videos]
         return _ok(data={
-            "total": 0,
+            "total": len(items),
             "cursor": "",
-            "videos": [],
-            "_note": "视频号视频列表需接通 wx_video_sdk, 当前返回占位数据",
+            "has_more": len(items) == page_size,
+            "videos": items,
         })
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise UpstreamError(f"视频号视频列表失败: {e}")
+    except ClientError as e:
+        raise UpstreamError(str(e))
 
 
 # ─── 视频详情 (文档 2.2.4) ───
@@ -93,23 +89,42 @@ async def video_list(
 async def video_stats(
     account_id: str = Query(..., description="账号ID"),
     video_url: str = Query("", description="视频URL"),
-    object_id: str = Query("", description="视频对象ID"),
+    object_id: str = Query("", description="视频export_id"),
 ):
     """获取视频号单条短视频详细数据"""
     try:
+        client = _get_client(account_id)
+        if not object_id and video_url:
+            raise HTTPException(status_code=400, detail="请提供 export_id (object_id)")
+        if not object_id:
+            raise HTTPException(status_code=400, detail="请提供视频 export_id")
+        videos = client.get_video_list(page_size=50)
+        match = None
+        for v in videos:
+            if v.get("exportId") == object_id:
+                match = v
+                break
+        if not match:
+            raise HTTPException(status_code=404, detail="未找到该视频")
+        item = _video_to_item(match)
+        # 获取评论
+        try:
+            comments = client.get_comment_list(object_id)
+            item["comments"] = [_comment_to_item(c) for c in comments[:20]]
+        except Exception:
+            item["comments"] = []
         return _ok(data={
-            "video_id": "",
-            "title": "",
-            "play_count": 0,
-            "like_count": 0,
-            "share_count": 0,
-            "comment_count": 0,
-            "favorite_count": 0,
+            "video_id": item.get("export_id", ""),
+            "title": item.get("title", ""),
+            "play_count": item.get("read_count", 0),
+            "like_count": item.get("like_count", 0),
+            "share_count": item.get("forward_count", 0),
+            "comment_count": item.get("comment_count", 0),
+            "favorite_count": item.get("fav_count", 0),
             "stat_date": "",
-            "_note": "视频号视频详情需接通 wx_video_sdk, 当前返回占位数据",
         })
-    except Exception as e:
-        raise UpstreamError(f"视频号视频详情失败: {e}")
+    except ClientError as e:
+        raise UpstreamError(str(e))
 
 
 # ─── 直播列表 (文档 2.4.1) ───
@@ -122,14 +137,30 @@ async def live_list(
 ):
     """获取视频号历史直播记录列表"""
     try:
+        client = _get_client(account_id)
+        result = client.get_live_replay_list(page_size=page_size)
+        lives = result.get("live_list", []) if isinstance(result, dict) else []
+        items = []
+        for live in lives:
+            items.append({
+                "live_id": live.get("liveId", ""),
+                "title": live.get("liveDesc", ""),
+                "description": live.get("liveDesc", ""),
+                "create_time": live.get("createTime", ""),
+                "start_time": live.get("startTime", ""),
+                "end_time": live.get("endTime", ""),
+                "live_url": live.get("shareUrl", ""),
+                "status": "finished" if live.get("endTime") else "live",
+                "cover_url": live.get("coverUrl", ""),
+            })
         return _ok(data={
-            "total": 0,
+            "total": result.get("totalCount", len(items)) if isinstance(result, dict) else len(items),
             "cursor": "",
-            "lives": [],
-            "_note": "视频号直播列表需接通 wx_video_sdk, 当前返回占位数据",
+            "has_more": False,
+            "lives": items,
         })
-    except Exception as e:
-        raise UpstreamError(f"视频号直播列表失败: {e}")
+    except ClientError as e:
+        raise UpstreamError(str(e))
 
 
 # ─── 直播详情 (文档 2.4.2) ───
@@ -140,22 +171,25 @@ async def live_stats(
     live_url: str = Query("", description="直播间URL"),
     live_id: str = Query("", description="直播ID"),
 ):
-    """获取视频号单场直播详细数据"""
+    """获取视频号单场直播详细数据 — 返回日汇总 + 粉丝趋势"""
     try:
+        client = _get_client(account_id)
+        total_data = client.get_live_total_data()
+        fans_trend = client.get_live_fans_trend()
         return _ok(data={
-            "live_id": "",
+            "live_id": live_id or "",
             "title": "",
-            "view_count": 0,
-            "peak_online": 0,
-            "total_interactions": 0,
-            "like_count": 0,
-            "comment_count": 0,
-            "share_count": 0,
-            "new_followers": 0,
-            "total_gift_amount": 0,
-            "avg_watch_duration": 0,
+            "view_count": total_data.get("total_watch_uv", 0),
+            "peak_online": total_data.get("max_online", 0),
+            "total_interactions": total_data.get("total_comment", 0) + total_data.get("total_like", 0),
+            "like_count": total_data.get("total_like", 0),
+            "comment_count": total_data.get("total_comment", 0),
+            "share_count": total_data.get("total_forward", 0),
+            "new_followers": total_data.get("new_follow", 0),
+            "total_gift_amount": total_data.get("total_gmv", 0) or 0,
+            "avg_watch_duration": total_data.get("avg_watch", 0),
             "stat_date": "",
-            "_note": "视频号直播详情需接通 wx_video_sdk, 当前返回占位数据",
+            "fans_trend": fans_trend,
         })
-    except Exception as e:
-        raise UpstreamError(f"视频号直播详情失败: {e}")
+    except ClientError as e:
+        raise UpstreamError(str(e))
