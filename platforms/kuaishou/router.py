@@ -4,7 +4,7 @@ import time as time_module
 from fastapi import APIRouter, HTTPException, Query
 
 from app.models.common import ApiResponse
-from app.core.exceptions import UpstreamError, RestrictedError
+from app.core.exceptions import ParamError, UpstreamError, RestrictedError
 from .external_api import parse_from_share_url, video_download, search, get_user_works
 from .internal_api import KuaishouInternalClient
 
@@ -31,12 +31,12 @@ async def api_parse_video(
 ):
     """解析快手视频 (文档 3.1.x 外部)"""
     if not video_url and not photo_id:
-        raise HTTPException(status_code=400, detail="video_url 或 photo_id 至少提供一个")
+        raise ParamError("video_url 或 photo_id 至少提供一个")
     try:
         if video_url:
             result = await parse_from_share_url(video_url)
         else:
-            raise HTTPException(status_code=400, detail="photo_id方式暂未支持")
+            raise ParamError("photo_id方式暂未支持")
         return _ok(data=result)
     except Exception as e:
         raise UpstreamError(f"快手解析失败: {e}")
@@ -95,7 +95,7 @@ async def api_follower_stats(account_id: str = Query(..., description="账号ID"
         cred = reg.get_credential(account_id)
         cookie = cred.get("cookie", "") if cred else ""
         if not cookie:
-            raise HTTPException(status_code=400, detail="账号Cookie未配置")
+            raise ParamError("账号Cookie未配置")
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_follower_stats()
@@ -119,7 +119,7 @@ async def api_follower_list(
         cred = reg.get_credential(account_id)
         cookie = cred.get("cookie", "") if cred else ""
         if not cookie:
-            raise HTTPException(status_code=400, detail="账号Cookie未配置")
+            raise ParamError("账号Cookie未配置")
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_follower_list(cursor, page_size)
@@ -143,7 +143,7 @@ async def api_video_list(
         cred = reg.get_credential(account_id)
         cookie = cred.get("cookie", "") if cred else ""
         if not cookie:
-            raise HTTPException(status_code=400, detail="账号Cookie未配置")
+            raise ParamError("账号Cookie未配置")
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_video_list(cursor, page_size)
@@ -167,7 +167,7 @@ async def api_video_stats(
         cred = reg.get_credential(account_id)
         cookie = cred.get("cookie", "") if cred else ""
         if not cookie:
-            raise HTTPException(status_code=400, detail="账号Cookie未配置")
+            raise ParamError("账号Cookie未配置")
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_video_stats(video_url, photo_id)

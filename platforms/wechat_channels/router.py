@@ -12,7 +12,7 @@ import time as time_module
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.core.exceptions import UpstreamError, RestrictedError, NotFoundError
+from app.core.exceptions import ParamError, UpstreamError, RestrictedError, NotFoundError
 from app.core.account.registry import get_registry
 
 from .client import client_pool, _video_to_item, _comment_to_item, ClientError
@@ -115,9 +115,9 @@ async def video_stats(
     try:
         client = _get_client(account_id)
         if not object_id and video_url:
-            raise HTTPException(status_code=400, detail="请提供 export_id (object_id)")
+            raise ParamError("请提供 export_id (object_id)")
         if not object_id:
-            raise HTTPException(status_code=400, detail="请提供视频 export_id")
+            raise ParamError("请提供视频 export_id")
         videos = client.get_video_list(page_size=50)
         match = None
         for v in videos:
