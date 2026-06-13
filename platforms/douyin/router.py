@@ -9,7 +9,7 @@ import json
 from fastapi import APIRouter, HTTPException, Query, Body
 
 from app.models.common import ApiResponse, CursorPage, OffsetPage
-from app.core.exceptions import RestrictedError, UpstreamError, AuthError
+from app.core.exceptions import RestrictedError, UpstreamError, AuthError, NotFoundError
 from app.core.account.registry import get_registry
 from app.core.guardian import Guardian
 
@@ -53,7 +53,7 @@ def _resolve_account(account_id: str) -> dict:
     registry = get_registry()
     info = registry.get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     return info
 
 
@@ -219,7 +219,7 @@ async def account_delete(account_id: str):
     """删除账号"""
     registry = get_registry()
     if not registry.delete(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     return _ok(data={"message": "已删除"})
 
 
@@ -347,7 +347,7 @@ async def video_stats(
             match = aweme
             break
     if not match:
-        raise HTTPException(status_code=404, detail="未找到该视频")
+        raise NotFoundError("未找到该视频")
     stat = match.get("statistics", {})
     return _ok(data={
         "video_id": str(match.get("aweme_id", "")),

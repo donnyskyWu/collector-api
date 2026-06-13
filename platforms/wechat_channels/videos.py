@@ -11,6 +11,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
+from app.core.exceptions import NotFoundError
 from app.core.account.registry import get_registry
 
 from .models import (
@@ -31,7 +32,7 @@ async def list_videos(
     """获取账号视频列表（含播放量、点赞数等数据）"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     try:
         client = client_pool.get(account_id)
@@ -55,7 +56,7 @@ async def video_stats(
     """获取账号视频统计数据汇总"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     try:
         client = client_pool.get(account_id)
@@ -105,7 +106,7 @@ async def get_video_detail(
     """获取单条视频详情（含完整数据和评论列表）"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     try:
         client = client_pool.get(account_id)
@@ -116,7 +117,7 @@ async def get_video_detail(
                 video = v
                 break
         if not video:
-            raise HTTPException(status_code=404, detail="视频不存在")
+            raise NotFoundError("视频不存在")
 
         raw_comments = client.get_comment_list(export_id)
     except HTTPException:

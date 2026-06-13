@@ -15,6 +15,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query
 
+from app.core.exceptions import NotFoundError
 from app.core.account.registry import get_registry
 
 from .models import (
@@ -90,7 +91,7 @@ async def get_live_list(
     """获取视频号直播回放列表"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     data = _try_get_replay_data(account_id)
     objs = data.get("replay", {}).get("replayObjects", [])
@@ -140,7 +141,7 @@ async def get_live_daily_summary(account_id: str):
     """获取直播数据日汇总（场次/观众/新增粉丝/GMV）"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     data = _try_get_total_data(account_id)
     return ApiResponse(data=LiveDailySummary(
@@ -158,7 +159,7 @@ async def get_live_fans_trend(account_id: str):
     """获取直播粉丝趋势（两日对比）"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     data = _try_get_fans_trend(account_id)
     if not data:
@@ -189,7 +190,7 @@ async def get_live_history(account_id: str):
     """获取直播历史统计数据（单场级别）"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     data = _try_get_live_history(account_id)
     objs = data.get("liveObjectList", [])

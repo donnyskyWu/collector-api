@@ -7,7 +7,7 @@ import uuid
 import json
 from fastapi import APIRouter, HTTPException, Query, Header
 
-from app.core.exceptions import RestrictedError, UpstreamError, AuthError
+from app.core.exceptions import RestrictedError, UpstreamError, AuthError, NotFoundError
 from app.core.account.registry import get_registry
 
 logger = logging.getLogger("collector.wechat_mp")
@@ -193,7 +193,7 @@ async def article_db_detail(article_id: int):
     import json
     row = get_article_by_id(article_id)
     if not row:
-        raise HTTPException(status_code=404, detail="文章不存在")
+        raise NotFoundError("文章不存在")
     content_blocks = json.loads(row.get("content_blocks", "[]") or "[]")
     image_urls = json.loads(row.get("image_urls", "[]") or "[]")
     return _ok(data={

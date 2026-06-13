@@ -16,6 +16,7 @@ import logging
 
 from fastapi import APIRouter, Body, HTTPException
 
+from app.core.exceptions import NotFoundError
 from app.core.account.registry import get_registry
 from app.core.guardian import Guardian as SharedGuardian
 
@@ -62,7 +63,7 @@ async def get_account_detail(account_id: str):
     registry = get_registry()
     info = registry.get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     return ApiResponse(data=_account_to_info(info))
 
 
@@ -72,7 +73,7 @@ async def update_account_config(account_id: str, nickname: str = Body(None), pro
     registry = get_registry()
     info = registry.get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     if nickname is not None:
         registry.update_nickname(account_id, nickname)
     # proxy_id is not yet supported through the current registry
@@ -84,7 +85,7 @@ async def delete_account_api(account_id: str):
     """删除账号"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     registry.delete(account_id)
     client_pool.remove(account_id)
     return ApiResponse(message="已删除")
@@ -96,7 +97,7 @@ async def refresh_account(account_id: str, cookie: str = Body(None)):
     registry = get_registry()
     info = registry.get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     if cookie:
         registry.update_credential(account_id, {"cookie": cookie})
@@ -114,7 +115,7 @@ async def get_account_stats(account_id: str):
     registry = get_registry()
     info = registry.get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
 
     try:
         client = client_pool.get(account_id)
@@ -149,7 +150,7 @@ async def reset_circuit_break(account_id: str):
     """手动重置账号的熔断状态"""
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     # Use a shared guardian — in practice each platform has its own
     # that's accessible from the guard instance in client.py
     from .client import _channels_guardian

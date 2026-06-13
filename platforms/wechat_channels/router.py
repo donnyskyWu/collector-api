@@ -12,7 +12,7 @@ import time as time_module
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.core.exceptions import UpstreamError, RestrictedError
+from app.core.exceptions import UpstreamError, RestrictedError, NotFoundError
 from app.core.account.registry import get_registry
 
 from .client import client_pool, _video_to_item, _comment_to_item, ClientError
@@ -45,7 +45,7 @@ def _get_client(account_id: str):
     """获取受管理的 SDK 客户端"""
     info = get_registry().get(account_id)
     if not info:
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     return client_pool.get(account_id)
 
 
@@ -125,7 +125,7 @@ async def video_stats(
                 match = v
                 break
         if not match:
-            raise HTTPException(status_code=404, detail="未找到该视频")
+            raise NotFoundError("未找到该视频")
         item = _video_to_item(match)
         try:
             comments = client.get_comment_list(object_id)

@@ -9,6 +9,7 @@ import uuid
 
 from fastapi import APIRouter, Body, HTTPException
 
+from app.core.exceptions import NotFoundError
 from app.core.account.registry import get_registry
 
 from .models import ApiResponse, QRCodeResponse, LoginStatusResponse, SessionInfo, now_iso
@@ -52,7 +53,7 @@ async def get_qrcode():
 @router.post("/status", response_model=ApiResponse[LoginStatusResponse])
 async def poll_login_status(session_id: str = Body(...)):
     if session_id not in _login_sessions:
-        raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
+        raise NotFoundError("登录会话不存在或已过期")
     session = _login_sessions[session_id]
     steps = session["steps"]
     try:
@@ -128,7 +129,7 @@ async def list_sessions():
 async def logout(account_id: str):
     registry = get_registry()
     if not registry.get(account_id):
-        raise HTTPException(status_code=404, detail="账号不存在")
+        raise NotFoundError("账号不存在")
     registry.delete(account_id)
     client_pool.remove(account_id)
     return ApiResponse(message="已登出")

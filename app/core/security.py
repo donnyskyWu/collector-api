@@ -10,7 +10,7 @@ logger = logging.getLogger("collector.security")
 
 
 class APIAuthMiddleware(BaseHTTPMiddleware):
-    EXCLUDED_PATHS = {"/", "/docs", "/openapi.json", "/redoc", "/api/health"}
+    EXCLUDED_PATHS = {"/", "/docs", "/openapi.json", "/redoc", "/api/health", "/api/stats", "/api/auth/keys"}
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
