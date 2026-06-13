@@ -11,7 +11,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, UpstreamError
 from app.core.account.registry import get_registry
 
 from .models import (
@@ -38,7 +38,7 @@ async def list_videos(
         client = client_pool.get(account_id)
         raw_videos = client.get_video_list(page_size=page_size)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise UpstreamError(str(e))
 
     items = [_video_to_item(v) for v in raw_videos]
     return ApiResponse(data=VideoListResponse(
@@ -62,7 +62,7 @@ async def video_stats(
         client = client_pool.get(account_id)
         raw_videos = client.get_video_list(page_size=page_size)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise UpstreamError(str(e))
 
     if not raw_videos:
         return ApiResponse(data=VideoStatsResponse(account_id=account_id))
@@ -123,7 +123,7 @@ async def get_video_detail(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise UpstreamError(str(e))
 
     item = _video_to_item(video)
     comments = [_comment_to_item(c) for c in raw_comments]

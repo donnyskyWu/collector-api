@@ -7,9 +7,9 @@ import json
 import logging
 import uuid
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, UpstreamError, ParamError
 from app.core.account.registry import get_registry
 
 from .models import ApiResponse, QRCodeResponse, LoginStatusResponse, SessionInfo, now_iso
@@ -34,20 +34,20 @@ def _identity_field(account: dict, key: str, default: str = "") -> str:
 @router.post("/qrcode", response_model=ApiResponse[QRCodeResponse])
 async def get_qrcode():
     if not _SDK_AVAILABLE:
-        raise HTTPException(status_code=503, detail="wx_video_sdk 未就绪")
+        raise UpstreamError("wx_video_sdk 未就绪")
     tmp_id = f"tmp_{uuid.uuid4().hex[:8]}"
     client = client_pool.get(tmp_id)
     try:
         steps = client.login_steps()
         status, msg = next(steps)
         if status != "QR_CODE_READY":
-            raise HTTPException(status_code=500, detail=f"获取二维码失败: {msg}")
+            raise UpstreamError(f"获取二维码失败: {msg}")
         token = getattr(client.client, "token", "") if client.client else ""
         _login_sessions[tmp_id] = {"token": token, "steps": steps, "created_at": now_iso()}
         return ApiResponse(data=QRCodeResponse(token=token, qrcode_url=msg))
     except ClientError as e:
         client_pool.remove(tmp_id)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise UpstreamError(str(e))
 
 
 @router.post("/status", response_model=ApiResponse[LoginStatusResponse])
@@ -86,7 +86,7 @@ async def poll_login_status(session_id: str = Body(...)):
 @router.post("/cookie", response_model=ApiResponse[SessionInfo])
 async def login_with_cookie(cookie: str = Body(...), nickname: str = Body("")):
     if not _SDK_AVAILABLE:
-        raise HTTPException(status_code=503, detail="wx_video_sdk 未就绪")
+        raise UpstreamError("wx_video_sdk 未就绪")
     tmp_id = f"tmp_{uuid.uuid4().hex[:12]}"
     client = client_pool.get(tmp_id)
     ok = client.init_with_cookie(cookie)
@@ -95,7 +95,7 @@ async def login_with_cookie(cookie: str = Body(...), nickname: str = Body("")):
     finder_username = c.finder_username if c else ""
     if not ok or not finder_username:
         client_pool.remove(tmp_id)
-        raise HTTPException(status_code=400, detail="Cookie 无效，未能获取账号信息")
+        raise ParamError("Cookie 无效，未能获取账号信息")
     registry = get_registry()
     account_id = registry.create(
         platform="wechat_channels",

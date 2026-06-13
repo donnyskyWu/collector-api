@@ -14,9 +14,9 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, UpstreamError
 from app.core.account.registry import get_registry
 from app.core.guardian import Guardian as SharedGuardian
 
@@ -121,7 +121,7 @@ async def get_account_stats(account_id: str):
         client = client_pool.get(account_id)
         videos = client.get_video_list(page_size=50)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise UpstreamError(str(e))
 
     total_reads = total_likes = total_favs = 0
     total_comments = total_forwards = 0

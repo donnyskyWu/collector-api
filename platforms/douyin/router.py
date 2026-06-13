@@ -6,14 +6,12 @@ import time as time_module
 from typing import Any
 import json
 
-from fastapi import APIRouter, HTTPException, Query, Body
+from fastapi import APIRouter, Query, Body
 
 from app.models.common import ApiResponse, CursorPage, OffsetPage
-from app.core.exceptions import RestrictedError, UpstreamError, AuthError, NotFoundError
+from app.core.exceptions import ParamError, RestrictedError, UpstreamError, AuthError, NotFoundError
 from app.core.account.registry import get_registry
-from app.core.guardian import Guardian
-
-from .client import request as douyin_request
+from .client import request as douyin_request, _guardian
 from .endpoints import USER_PROFILE, USER_POST, USER_FOLLOWING, USER_FOLLOWER, DOUYIN_DOMAIN
 from .models import (
     ApiResponse as OldApiResponse,  # no longer used for envelope
@@ -27,8 +25,7 @@ from .models import (
 
 logger = logging.getLogger("douyin.router")
 
-# 抖音专属 guardian（抖音限速宽松: 10/min）
-_douyin_guardian = Guardian(account_rate_max=10, global_rate_max=50)
+# 抖音 guardian 共用 client._guardian（抖音限速宽松: 10/min）
 
 # ─── Routers ────────────────────────────────────────────
 internal_router = APIRouter(prefix="/api/v1/internal/douyin", tags=["抖音-内部"])
@@ -125,7 +122,7 @@ async def login_with_cookie(req: CookieLoginRequest):
     """导入 Cookie 登录抖音"""
     cookie = req.cookie.strip()
     if not cookie or "sessionid" not in cookie:
-        raise HTTPException(status_code=400, detail="Cookie 缺少 sessionid，请检查")
+        raise ParamError("Cookie 缺少 sessionid，请检查")
     registry = get_registry()
     identity = {"sec_uid": ""}
     account_id = registry.create("douyin", {"cookie": cookie}, identity=identity, nickname=req.nickname or "")
@@ -203,14 +200,14 @@ async def account_refresh(account_id: str, req: RefreshCookieRequest):
     registry = get_registry()
     registry.update_credential(account_id, {"cookie": req.cookie.strip()})
     registry.mark_active(account_id)
-    _douyin_guardian.reset(account_id)
+    _guardian.reset(account_id)
     return _ok(data={"message": "Cookie 已更新"})
 
 
 @internal_router.post("/accounts/{account_id}/reset-circuit-break")
 async def reset_circuit_break(account_id: str):
     """手动重置熔断状态"""
-    _douyin_guardian.reset(account_id)
+    _guardian.reset(account_id)
     return _ok(data={"message": "熔断已重置"})
 
 
@@ -278,7 +275,7 @@ async def video_list(
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     try:
         data = douyin_request(account_id, USER_POST, {
             "sec_user_id": sec_uid,
@@ -324,11 +321,11 @@ async def video_stats(
 ):
     """采集单条短视频的播放/点赞/转发等数据 (文档 2.3.4)"""
     if not video_url and not item_id:
-        raise HTTPException(status_code=400, detail="video_url 或 item_id 至少提供一个")
+        raise ParamError("video_url 或 item_id 至少提供一个")
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     try:
         data = douyin_request(account_id, USER_POST, {
             "sec_user_id": sec_uid,
@@ -373,7 +370,7 @@ async def follower_stats(
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     try:
         data = douyin_request(account_id, USER_PROFILE, {"sec_user_id": sec_uid})
     except RuntimeError as e:
@@ -404,7 +401,7 @@ async def follower_list(
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     try:
         data = douyin_request(account_id, USER_FOLLOWER, {
             "sec_user_id": sec_uid,
@@ -442,7 +439,7 @@ async def user_video_stats(account_id: str, count: int = 50):
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     total_plays = total_likes = total_comments = total_shares = total_collects = 0
     cursor = 0
     all_videos = []
@@ -492,7 +489,7 @@ async def user_following(account_id: str, offset: int = 0, count: int = 20):
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+        raise ParamError("无法获取 sec_uid")
     try:
         data = douyin_request(account_id, USER_FOLLOWING, {
             "sec_user_id": sec_uid,
@@ -536,7 +533,7 @@ async def parse_video(
     if m:
         aweme_id = m.group(1)
     if not aweme_id:
-        raise HTTPException(status_code=400, detail="无法从URL解析视频ID")
+        raise ParamError("无法从URL解析视频ID")
     try:
         headers = {
             "User-Agent": (
@@ -587,7 +584,7 @@ async def video_download(
     if m:
         aweme_id = m.group(1)
     if not aweme_id:
-        raise HTTPException(status_code=400, detail="无法从URL解析视频ID")
+        raise ParamError("无法从URL解析视频ID")
     try:
         headers = {
             "User-Agent": (

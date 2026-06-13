@@ -8,7 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Header, HTTPException, Query
 
 from app.core.account.registry import get_registry
-from app.core.exceptions import UpstreamError
+from app.core.exceptions import AuthError, UpstreamError
 
 from .client import BilibiliClient
 from .models import (
@@ -241,7 +241,7 @@ async def get_my_videos(
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         info = await client.get_self_info()
         if not info:
-            raise HTTPException(400, "未登录，请先扫码登录")
+            raise AuthError("未登录，请先扫码登录")
         mid = info.get("mid", 0)
         raw = await client.get_user_videos(mid, pn, ps)
         vlist = raw.get("list", {}).get("vlist", []) if isinstance(raw, dict) else []
