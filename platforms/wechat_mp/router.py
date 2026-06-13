@@ -31,17 +31,27 @@ def _get_session(account_id: str) -> dict:
     return {"token": cred["token"], "cookie": cred["cookie"]}
 
 
+def _get_any_session() -> dict:
+    """从注册表找到第一个可用公众号 session"""
+    reg = get_registry()
+    for acct in reg.list_by_platform("wechat_mp"):
+        cred = reg.get_credential(acct["account_id"])
+        if cred and cred.get("token") and cred.get("cookie"):
+            return {"token": cred["token"], "cookie": cred["cookie"]}
+    raise AuthError("未找到任何公众号会话，请先通过 /login/cookie 导入")
+
+
 # ═══════════ 搜索 (保留增强) ═══════════
 
 @internal_router.get("/search-account")
 async def search_account(
     keyword: str = Query(..., description="公众号名称关键词"),
     count: int = Query(5, description="返回数量"),
-    account_id: str = Query(..., description="会话账号ID"),
+    account_id: str = Query("", description="会话账号ID（可选，不传则用默认session）"),
 ):
-    """搜索公众号 (增强)"""
+    """搜索公众号 (增强) — 返回 fakeid，用于 article-list"""
     try:
-        session = _get_session(account_id)
+        session = _get_session(account_id) if account_id else _get_any_session()
         from .client import search_account as _search
         result = _search(keyword, session, count=count)
         return _ok(data=result)
@@ -53,7 +63,8 @@ async def search_account(
 
 @internal_router.get("/article-list")
 async def article_list(
-    account_id: str = Query(..., description="账号ID"),
+    account_id: str = Query(..., description="会话账号ID"),
+    fakeid: str = Query(..., description="公众号fakeid（通过搜索接口获取）"),
     offset: int = Query(0, description="分页偏移量"),
     count: int = Query(20, description="每页数量"),
     begin_date: str = Query("", description="起始日期"),
@@ -62,10 +73,7 @@ async def article_list(
     """获取公众号已发布的文章列表 (文档 2.1.3)"""
     try:
         session = _get_session(account_id)
-        fakeid = Query("", description="公众号fakeid")
         from .client import get_articles_list as _articles
-        # Need fakeid — get from search or account id mapping
-        # For now, use fakeid from query
         result = _articles(fakeid, session, begin=offset, count=min(count, 20))
         return _ok(data={
             "total": result.get("total", 0),
