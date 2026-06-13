@@ -369,8 +369,25 @@ async def video_stats(
 async def follower_stats(
     account_id: str = Query(..., description="账号ID"),
 ):
-    """获取抖音粉丝统计 — 当日新增/掉粉依赖创作者后台, 当前受限"""
-    raise RestrictedError("当日新增粉丝/掉粉指标依赖创作者后台数据通道，当前未接入")
+    """获取抖音粉丝统计 — 总数从公开接口获取，当日新增/掉粉依赖创作者后台"""
+    info = _resolve_account(account_id)
+    sec_uid = _get_sec_uid(account_id, info)
+    if not sec_uid:
+        raise HTTPException(status_code=400, detail="无法获取 sec_uid")
+    try:
+        data = douyin_request(account_id, USER_PROFILE, {"sec_user_id": sec_uid})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+    user = data.get("user", {})
+    return _ok(data={
+        "total_followers": user.get("follower_count", 0),
+        "new_followers_today": None,
+        "unfollowed_today": None,
+        "net_growth_today": None,
+        "stat_date": "",
+        "_restricted": ["new_followers_today", "unfollowed_today", "net_growth_today"],
+        "_restricted_note": "这些指标依赖创作者后台数据通道，当前未接入",
+    })
 
 
 # ═══════════════════════════════════════════════════════

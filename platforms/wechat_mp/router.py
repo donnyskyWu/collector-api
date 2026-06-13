@@ -254,8 +254,19 @@ async def login_cookie(
 # ═══════════ 受限端点 (文档 2.1.1 / 2.1.2 / 2.1.4) ═══════════
 
 @internal_router.get("/follower-stats")
-async def follower_stats():
-    raise RestrictedError("公众号粉丝数据(当日新增/掉粉)依赖官方开放平台接口, 当前未接入")
+async def follower_stats(account_id: str = Query(..., description="会话账号ID")):
+    """公众号粉丝统计 — 总数需从后台接口获取"""
+    # 公众号通过 web/Cookie 通道无法获取任何粉丝数据
+    # 即使是总数也需要官方 API
+    return _ok(data={
+        "total_followers": None,
+        "new_followers_today": None,
+        "unfollowed_today": None,
+        "net_growth_today": None,
+        "stat_date": "",
+        "_restricted": ["total_followers", "new_followers_today", "unfollowed_today", "net_growth_today"],
+        "_restricted_note": "公众号粉丝数据依赖官方开放平台 API (CGI/user_tags)，当前 web/Cookie 通道无法获取",
+    })
 
 
 @internal_router.get("/follower-list")
@@ -264,5 +275,27 @@ async def follower_list():
 
 
 @internal_router.get("/article-stats")
-async def article_stats():
-    raise RestrictedError("公众号文章阅读量/互动数据依赖官方后台接口, 当前未接入")
+async def article_stats(
+    account_id: str = Query(..., description="会话账号ID"),
+    article_url: str = Query(..., description="文章URL"),
+):
+    """公众号文章数据 — 正文可获取，阅读量/互动数据需后台"""
+    try:
+        session = _get_session(account_id)
+        from .client import download_article as _download
+        result = _download(article_url, session)
+        return _ok(data={
+            "article_id": "",
+            "title": result.get("title", ""),
+            "read_count": None,
+            "like_count": None,
+            "share_count": None,
+            "comment_count": None,
+            "favorite_count": None,
+            "stat_date": "",
+            "content_text": result.get("content_text", ""),
+            "_restricted": ["read_count", "like_count", "share_count", "comment_count", "favorite_count"],
+            "_restricted_note": "互动数据(阅读/点赞/转发)依赖公众号后台，web/Cookie 文章采集仅能获取正文",
+        })
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
