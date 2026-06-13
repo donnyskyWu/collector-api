@@ -96,6 +96,12 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("公众号保活策略加载失败: %s", e)
 
+        try:
+            from platforms.xiaohongshu.keepalive import XiaohongshuKeepAlive
+            patrol_engine.register_strategy(XiaohongshuKeepAlive())
+        except Exception as e:
+            logger.warning("小红书保活策略加载失败: %s", e)
+
         await patrol_engine.start()
     except Exception as e:
         logger.warning("保活引擎启动失败: %s", e)
