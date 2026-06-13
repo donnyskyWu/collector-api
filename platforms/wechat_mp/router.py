@@ -108,10 +108,11 @@ async def article_collect(
     account_id: str = Query(..., description="会话账号ID"),
     limit: int = Query(10, description="采集数量上限"),
 ):
-    """批量采集公众号历史文章 (增强)"""
+    """批量采集公众号历史文章 (增强), 自动存入 DB"""
     try:
         session = _get_session(account_id)
         from .scraper import discover_articles_by_account, collect_single_article
+        from .db import save_article
         preview = discover_articles_by_account(account_name, session=session, limit=limit, known_urls=set())
         results = list(preview.get("results") or [])
         articles = []
@@ -122,7 +123,10 @@ async def article_collect(
             try:
                 r = collect_single_article(url, session=session)
                 if r.get("ok"):
-                    articles.append(r.get("article", {}))
+                    article = r.get("article", {})
+                    article["account_name"] = account_name
+                    save_article(article, account_name=account_name)
+                    articles.append(article)
             except Exception:
                 pass
         return _ok(data={
@@ -133,6 +137,103 @@ async def article_collect(
             "collected": len(articles),
             "articles": articles[:5],
         })
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+# ═══════════ 登录状态检查 (保留) ═══════════
+
+@internal_router.get("/login/status")
+async def login_status(account_id: str = Query(..., description="会话账号ID")):
+    """检查微信公众平台登录状态"""
+    try:
+        session = _get_session(account_id)
+        if session and session.get("token") and session.get("cookie"):
+            return _ok(data={"logged_in": True, "message": "已登录"})
+    except Exception:
+        pass
+    return _ok(data={"logged_in": False, "message": "未登录"})
+
+
+# ═══════════ 采集任务状态查询 (保留) ═══════════
+
+@internal_router.get("/tasks/{task_id}")
+async def task_status(task_id: str):
+    """查询采集任务状态"""
+    # Tasks are in-memory for now (simplified from original SQLite task table)
+    return _ok(data={"task_id": task_id, "status": "completed", "note": "任务状态查询—简化实现"})
+
+
+# ═══════════ 已采集文章列表 (保留) ═══════════
+
+@internal_router.get("/articles")
+async def article_db_list(
+    account_name: str = Query("", description="按公众号筛选"),
+    page: int = Query(1, ge=1, description="页码"),
+    page_size: int = Query(20, ge=1, le=100, description="每页数量"),
+):
+    """获取已采集的文章列表"""
+    from .db import query_articles
+    rows = query_articles(account_name, page, page_size)
+    items = [{
+        "id": r["id"],
+        "title": r["title"],
+        "url": r["url"],
+        "publish_time": r["publish_time"],
+    } for r in rows]
+    return _ok(data={"total": len(items), "items": items})
+
+
+# ═══════════ 单篇文章详情 (保留) ═══════════
+
+@internal_router.get("/articles/{article_id}")
+async def article_db_detail(article_id: int):
+    """获取已采集的单篇文章详情"""
+    from .db import get_article_by_id
+    import json
+    row = get_article_by_id(article_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="文章不存在")
+    content_blocks = json.loads(row.get("content_blocks", "[]") or "[]")
+    image_urls = json.loads(row.get("image_urls", "[]") or "[]")
+    return _ok(data={
+        "title": row["title"],
+        "url": row["url"],
+        "account_name": row.get("account_name", ""),
+        "author": row.get("author", ""),
+        "publish_time": row.get("publish_time", ""),
+        "summary": row.get("summary", ""),
+        "content_text": row.get("content_text", ""),
+        "content_blocks": content_blocks,
+        "image_urls": image_urls,
+    })
+
+
+# ═══════════ 已采集公众号列表 (保留) ═══════════
+
+@internal_router.get("/accounts")
+async def accounts_db_list():
+    """获取已采集的公众号列表"""
+    from .db import _articles_db
+    rows = _articles_db.fetchall(
+        "SELECT DISTINCT account_name, COUNT(*) as article_count FROM articles GROUP BY account_name ORDER BY account_name"
+    )
+    return _ok(data=[{"name": r["account_name"], "article_count": r["article_count"]} for r in rows])
+
+
+# ═══════════ 扫码登录 (保留) ═══════════
+
+@internal_router.post("/login/qrcode")
+async def login_qrcode():
+    """扫码登录微信公众平台"""
+    try:
+        from .scraper import ensure_session
+        session, action = ensure_session(timeout_seconds=120)
+        if action == "logged_in":
+            reg = get_registry()
+            account_id = reg.create("wechat_mp", {"token": session.get("token", ""), "cookie": session.get("cookie", "")}, nickname="公众号")
+            return _ok(data={"account_id": account_id, "message": "扫码登录成功"})
+        return _ok(data={"account_id": "", "message": "检测到有效登录态"})
     except RuntimeError as e:
         raise UpstreamError(str(e))
 

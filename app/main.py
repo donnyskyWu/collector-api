@@ -165,5 +165,24 @@ async def health():
     return _ok(data={"status": "ok", "version": "1.0.0"})
 
 
+@app.get("/api/stats")
+async def api_stats():
+    """API 统计信息"""
+    return _ok(data={
+        "version": "1.0.0",
+        "routes": len([r for r in app.routes if hasattr(r, 'path')]),
+        "uptime": "running",
+    })
+
+
+@app.get("/api/auth/keys")
+async def api_auth_keys():
+    """列出认证信息"""
+    from app.core.account.registry import get_registry
+    reg = get_registry()
+    summary = reg.health_summary()
+    return _ok(data=summary)
+
+
 if __name__ == "__main__":
     uvicorn.run("app.main:app", host=settings.HOST, port=settings.PORT, reload=True)
