@@ -1,5 +1,5 @@
 workflow: full
-phase: verify
+phase: archive
 build_mode: subagent-driven-development
 build_pause: null
 isolation: branch
@@ -7,12 +7,12 @@ verify_mode: full
 base_ref: null
 design_doc: docs/superpowers/specs/2026-06-13-unify-collector-api-design.md
 plan: docs/superpowers/plans/2026-06-13-unify-collector-api.md
-verify_result: pending
+verify_result: pass
 verification_report: docs/superpowers/reports/2026-06-13-unify-collector-api-verify.md
-branch_status: pending
+branch_status: handled
 created_at: 2026-06-13
-verified_at: null
-archived: false
+verified_at: 2026-06-13
+archived: true
 build_command: .venv/bin/python -m pytest tests/ -v
 handoff_context: openspec/changes/unify-collector-api/.comet/handoff/design-context.json
 handoff_hash: 055813dde54d55824111d22dd6ec8e2f9e2d12a63bfed81292c927179d113d7f

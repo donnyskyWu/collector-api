@@ -2,6 +2,8 @@
 comet_change: unify-collector-api
 role: technical-design
 canonical_spec: openspec
+archived-with: 2026-06-13-unify-collector-api
+status: final
 ---
 
 # unify-collector-api 技术设计文档

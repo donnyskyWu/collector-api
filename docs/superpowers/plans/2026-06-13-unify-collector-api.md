@@ -2,6 +2,7 @@
 change: unify-collector-api
 design-doc: docs/superpowers/specs/2026-06-13-unify-collector-api-design.md
 base-ref: cb04d8fbe340f5e3b9e190ca4fa6cdf2d2c77a64
+archived-with: 2026-06-13-unify-collector-api
 ---
 
 # unify-collector-api 实现计划
@@ -16,6 +17,7 @@ base-ref: cb04d8fbe340f5e3b9e190ca4fa6cdf2d2c77a64
 
 **迁移顺序:** 阶段0骨架+共享层 → 阶段1抖音 → 阶段2 B站 → 阶段3快手 → 阶段4抖音直播 → 阶段5视频号 → 阶段6公众号 → 阶段7留桩+验证
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 文件结构清单
 
@@ -73,6 +75,7 @@ pyproject.toml
 .env.example
 ```
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 阶段 0：项目骨架 + 共享基础设施层 + 账号框架
 
@@ -1720,6 +1723,7 @@ git add -A && git commit -m "feat(phase0): PatrolEngine + PlaywrightManager (sin
 pytest tests/ -v
 ```
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 阶段 1：平台迁入 — 抖音 (platform-douyin)
 
@@ -1886,6 +1890,7 @@ git add -A && git commit -m "feat(phase1): douyin keepalive strategy"
 
 - [ ] 验证抖音端点可用(手动 smoke test: 健康检查 + 视频列表)
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 阶段 2-6：B站 → 快手 → 抖音直播 → 视频号 → 公众号
 
@@ -1969,6 +1974,7 @@ cp "/Users/chiron/项目测试/采集 api 测试/scraper/wechat_mp_core.py" plat
 ```
 git 提交标记 `feat(phase6): wechat_mp platform migration`。
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 阶段 7：留桩端点 + OpenAPI 完整性核对
 
@@ -2060,6 +2066,7 @@ kill %1 2>/dev/null
 git add -A && git commit -m "fix(phase7): OpenAPI completeness - all 25 spec endpoints visible"
 ```
 
+archived-with: 2026-06-13-unify-collector-api
 ---
 ## 阶段间依赖与验证链
 
