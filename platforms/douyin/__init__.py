@@ -1,1 +1,3 @@
-# Will be updated in Task 1.4 when router is created
+from .router import internal_router, external_router
+
+__all__ = ["internal_router", "external_router"]

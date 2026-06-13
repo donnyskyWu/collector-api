@@ -1,5 +1,8 @@
 from fastapi import APIRouter
 
+from platforms.douyin import internal_router as douyin_internal, external_router as douyin_external
+
 root_router = APIRouter()
 
-# 各平台 router 将在后续阶段挂载
+root_router.include_router(douyin_internal)
+root_router.include_router(douyin_external)
