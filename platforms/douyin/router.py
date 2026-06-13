@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time as time_module
 from typing import Any
+import json
 
 from fastapi import APIRouter, HTTPException, Query, Body
 
@@ -85,7 +86,7 @@ def _get_sec_uid(account_id: str, info: dict) -> str:
         if match:
             sec_uid = match.group(1)
             identity["sec_uid"] = sec_uid
-            registry.update_credential(account_id, cred)
+            registry.update_identity(account_id, identity)
             return sec_uid
     except Exception:
         pass
@@ -213,6 +214,15 @@ async def reset_circuit_break(account_id: str):
     return _ok(data={"message": "熔断已重置"})
 
 
+@internal_router.delete("/accounts/{account_id}")
+async def account_delete(account_id: str):
+    """删除账号"""
+    registry = get_registry()
+    if not registry.delete(account_id):
+        raise HTTPException(status_code=404, detail="账号不存在")
+    return _ok(data={"message": "已删除"})
+
+
 # ═══════════════════════════════════════════════════════
 # 用户资料 (保留增强)
 # ═══════════════════════════════════════════════════════
@@ -233,8 +243,16 @@ async def user_profile(account_id: str):
     except RuntimeError as e:
         raise UpstreamError(str(e))
     user = data.get("user", {})
+    # Persist nickname and sec_uid back to registry (matches original behavior)
+    registry = get_registry()
+    nickname = user.get("nickname", info.get("nickname", ""))
+    if sec_uid and sec_uid != json.loads(info.get("identity", "{}")).get("sec_uid", ""):
+        identity = {"sec_uid": sec_uid}
+        registry.update_identity(account_id, identity)
+    if nickname and nickname != info.get("nickname", ""):
+        registry.update_nickname(account_id, nickname)
     return _ok(data={
-        "nickname": user.get("nickname", info.get("nickname", "")),
+        "nickname": nickname,
         "sec_uid": sec_uid,
         "avatar": (user.get("avatar_larger", {}) or {}).get("url_list", [""])[0],
         "follower_count": user.get("follower_count", 0),
@@ -581,3 +599,19 @@ async def video_download(
         })
     except Exception as e:
         raise UpstreamError(f"获取下载地址失败: {e}")
+
+
+# ═══════════════════════════════════════════════════════
+# 兼容旧路径 (path parameters, 放在文件末尾以规避 forward ref)
+# ═══════════════════════════════════════════════════════
+
+@internal_router.get("/accounts/{account_id}/videos")
+async def user_videos_legacy(account_id: str, max_cursor: int = 0, count: int = 20):
+    """(兼容旧路径) 获取账号发布的视频列表"""
+    return await video_list(account_id=account_id, cursor=max_cursor, page_size=count)
+
+
+@internal_router.get("/accounts/{account_id}/followers")
+async def user_followers_legacy(account_id: str, max_cursor: int = 0, count: int = 20):
+    """(兼容旧路径) 获取粉丝列表"""
+    return await follower_list(account_id=account_id, cursor=max_cursor, page_size=count)

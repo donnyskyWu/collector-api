@@ -86,6 +86,22 @@ class AccountRepository:
             )
             conn.commit()
 
+    def update_identity(self, account_id: str, identity: str):
+        with self._store.connect() as conn:
+            conn.execute(
+                "UPDATE accounts SET identity=?, updated_at=? WHERE account_id=?",
+                (identity, _now(), account_id),
+            )
+            conn.commit()
+
+    def update_nickname(self, account_id: str, nickname: str):
+        with self._store.connect() as conn:
+            conn.execute(
+                "UPDATE accounts SET nickname=?, updated_at=? WHERE account_id=?",
+                (nickname, _now(), account_id),
+            )
+            conn.commit()
+
     def touch(self, account_id: str):
         with self._store.connect() as conn:
             conn.execute(

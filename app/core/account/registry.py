@@ -67,6 +67,14 @@ class AccountRegistry:
             account_id, json.dumps(credential, ensure_ascii=False)
         )
 
+    def update_identity(self, account_id: str, identity: dict):
+        self._repo.update_identity(
+            account_id, json.dumps(identity, ensure_ascii=False)
+        )
+
+    def update_nickname(self, account_id: str, nickname: str):
+        self._repo.update_nickname(account_id, nickname)
+
     def touch(self, account_id: str):
         self._repo.touch(account_id)
 
