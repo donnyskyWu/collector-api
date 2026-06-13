@@ -1,16 +1,36 @@
-"""微信视频号 API — 对齐文档 2.2 + 2.4"""
+"""
+微信视频号 API — 统一路由入口
 
+聚合了:
+  1. 文档对齐端点 (follower-stats, video-list, video-stats, live-list, live-stats, follower-list)
+  2. 原始 wechat-video-api 恢复端点 (auth, accounts, videos, live)
+  3. 外部访问路径 — wechat-channels-live 对齐文档 2.4
+"""
 from __future__ import annotations
 import logging
 import time as time_module
+
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.exceptions import UpstreamError, RestrictedError
 from app.core.account.registry import get_registry
+
 from .client import client_pool, _video_to_item, _comment_to_item, ClientError
+from .auth import router as auth_router
+from .accounts import router as accounts_router
+from .videos import router as videos_router
+from .live import router as live_router
 
 logger = logging.getLogger("collector.wechat_channels")
+
+# ─── Internal router: /api/v1/internal/wechat-channels/* ──────
 internal_router = APIRouter(prefix="/api/v1/internal/wechat-channels", tags=["视频号"])
+
+# Mount original restored sub-routers
+internal_router.include_router(auth_router)      # /auth/*
+internal_router.include_router(accounts_router)  # /accounts/*
+internal_router.include_router(videos_router)    # /accounts/{id}/videos, /videos/{id}
+internal_router.include_router(live_router)      # /accounts/{id}/lives/*
 
 
 def _now_ms() -> int:
@@ -107,7 +127,6 @@ async def video_stats(
         if not match:
             raise HTTPException(status_code=404, detail="未找到该视频")
         item = _video_to_item(match)
-        # 获取评论
         try:
             comments = client.get_comment_list(object_id)
             item["comments"] = [_comment_to_item(c) for c in comments[:20]]
@@ -193,3 +212,15 @@ async def live_stats(
         })
     except ClientError as e:
         raise UpstreamError(str(e))
+
+
+# ─── wechat-channels-live: 文档对齐专用路由 ───────────────────
+# 文档要求 /internal/wechat-channels-live/live-list 和 /live-stats
+# 这两个端点的 SDK 增强版已在 channels 路由上有，此处加 doc-aligned 副本
+
+live_spec_router = APIRouter(prefix="/api/v1/internal/wechat-channels-live", tags=["视频号直播"])
+
+# Reuse the same handler functions — they're defined above
+# We mount them as GET endpoints on the live_spec_router
+live_spec_router.add_api_route("/live-list", live_list, methods=["GET"])
+live_spec_router.add_api_route("/live-stats", live_stats, methods=["GET"])
