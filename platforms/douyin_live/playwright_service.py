@@ -6,7 +6,7 @@
 import asyncio, json, re, logging
 from pathlib import Path
 from typing import Optional, Any
-from playwright.async_api import async_playwright
+from app.playwright.browser import get_pw_manager
 
 logger = logging.getLogger("douyin-live")
 
@@ -26,9 +26,9 @@ class DouyinLiveService:
     async def ensure_login(self):
         if self._login_done:
             return
-        self._pw = await async_playwright().__aenter__()
-        self._browser = await self._pw.chromium.launch(headless=False, channel="chrome")
-        self._context = await self._browser.new_context(viewport={"width":1440,"height":900})
+        pw = get_pw_manager()
+        self._browser = await pw.ensure_browser()
+        self._context = await pw.new_context(viewport={"width": 1440, "height": 900})
         self._page = await self._context.new_page()
 
         # Try cached cookies
@@ -199,8 +199,12 @@ class DouyinLiveService:
         }]
 
     async def close(self):
-        if self._browser:
-            await self._browser.close()
+        """只清理自己的 context，不关闭共享浏览器"""
+        pw = get_pw_manager()
+        if self._context:
+            await pw.close_context(self._context)
+            self._context = None
+        self._page = None
         self._login_done = False
 
 _service: Optional[DouyinLiveService] = None
