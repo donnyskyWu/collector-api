@@ -73,16 +73,27 @@ class BilibiliClient:
             await asyncio.sleep(self._min_delay - elapsed)
         self._last_request = time.time()
 
+    WBI_PATHS = ("/x/space/", "/x/web-interface/search/type")
+
     async def _request(self, path: str, params: dict[str, Any] | None = None,
                        max_retries: int = 5,
                        base_url: str | None = None) -> dict | list:
         base = base_url or self.BASE_URL
         url = f"{base}{path}"
         last_error = None
+        # 自动 wbi 签名（仅对需要签名的端点）
+        signed_params = dict(params or {})
+        if any(path.startswith(p) for p in self.WBI_PATHS):
+            try:
+                await self._ensure_wbi_keys()
+                if self._wbi_keys:
+                    signed_params = self._sign_wbi(signed_params)
+            except Exception:
+                pass
         for attempt in range(max_retries):
             await self._rate_limit()
             try:
-                resp = await self._client.get(url, params=params)
+                resp = await self._client.get(url, params=signed_params)
             except httpx.RequestError as e:
                 last_error = e
                 await asyncio.sleep((attempt + 1) * 2)
@@ -153,7 +164,7 @@ class BilibiliClient:
             raise Exception("wbi keys 未初始化")
         mixin_key = self._get_mixin_key(keys["img_key"], keys["sub_key"])
         signed = dict(params or {})
-        signed["wts"] = round(time.time())
+        signed["wts"] = int(time.time())
         signed = dict(sorted(signed.items()))
         filtered = {}
         for k, v in signed.items():
