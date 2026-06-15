@@ -217,15 +217,14 @@ class BilibiliClient:
         elif poll_code == 86038:
             return "expired", None, None, "二维码已过期"
         elif poll_code == 0:
-            set_cookie = raw_resp.headers.get("set-cookie", "")
-            if not set_cookie:
+            # 从 httpx cookie jar 提取 cookie（而非手动解析 header）
+            cookies = {c.name: c.value for c in self._client.cookies.jar
+                       if c.domain.endswith("bilibili.com")}
+            if not cookies:
+                cookies = {c.name: c.value for c in self._client.cookies.jar}
+            cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+            if not cookie_str:
                 return "failed", None, None, "未获取到 Cookie"
-            cookie_parts = []
-            for part in set_cookie.split(","):
-                part = part.strip().split(";")[0]
-                if "=" in part:
-                    cookie_parts.append(part)
-            cookie_str = "; ".join(cookie_parts) if cookie_parts else set_cookie
             user_info = await self._get_user_info(cookie_str)
             return "confirmed", cookie_str, user_info, "登录成功"
         else:
