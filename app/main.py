@@ -154,7 +154,7 @@ async def handle_unexpected(request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
         content={
-            "code": 40006, "message": f"服务器内部错误: {exc}",
+            "code": 40006, "message": "服务器内部错误",
             "data": None, "request_id": rid, "timestamp": int(time.time() * 1000),
         },
     )

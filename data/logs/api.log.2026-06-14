@@ -1,0 +1,11 @@
+2026-06-14 17:20:33,820 [WARNING] collector.account: 账号 acc_bilibili_2957b7848e9c1ba8 标记为 cookie_expired
+2026-06-14 17:20:33,820 [WARNING] collector.account: 账号 acc_bilibili_2957b7848e9c1ba8 标记为 relogin_needed
+2026-06-14 17:20:33,822 [WARNING] collector.account: 账号 acc_douyin_4fa4656acb30436a 标记为 cookie_expired
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 请求失败 (1/3)
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 请求失败 (2/3)
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 触发熔断！冷却 60 秒
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 请求失败 (1/3)
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 请求失败 (2/3)
+2026-06-14 17:20:33,824 [WARNING] collector.guardian: 账号 acc1 触发熔断！冷却 0 秒
+2026-06-14 17:20:33,825 [WARNING] collector.guardian: 账号 acc1 请求失败 (1/2)
+2026-06-14 17:20:33,825 [WARNING] collector.guardian: 账号 acc1 触发熔断！冷却 60 秒

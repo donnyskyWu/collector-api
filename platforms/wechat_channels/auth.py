@@ -18,7 +18,21 @@ from .client import client_pool, ClientError, _SDK_AVAILABLE
 logger = logging.getLogger("collector.wechat_channels.auth")
 router = APIRouter(prefix="/auth", tags=["视频号-登录认证"])
 
+import time as _time
 _login_sessions: dict[str, dict] = {}
+_LOGIN_SESSION_TTL = 300  # 5 分钟过期
+
+
+def _cleanup_expired_sessions():
+    """清理过期的登录会话"""
+    now = _time.time()
+    expired = [
+        sid for sid, s in _login_sessions.items()
+        if now - s.get("_created_ts", 0) > _LOGIN_SESSION_TTL
+    ]
+    for sid in expired:
+        _login_sessions.pop(sid, None)
+        client_pool.remove(sid)
 
 
 def _identity_field(account: dict, key: str, default: str = "") -> str:
@@ -35,6 +49,7 @@ def _identity_field(account: dict, key: str, default: str = "") -> str:
 async def get_qrcode():
     if not _SDK_AVAILABLE:
         raise UpstreamError("wx_video_sdk 未就绪")
+    _cleanup_expired_sessions()
     tmp_id = f"tmp_{uuid.uuid4().hex[:8]}"
     client = client_pool.get(tmp_id)
     try:
@@ -43,7 +58,7 @@ async def get_qrcode():
         if status != "QR_CODE_READY":
             raise UpstreamError(f"获取二维码失败: {msg}")
         token = getattr(client.client, "token", "") if client.client else ""
-        _login_sessions[tmp_id] = {"token": token, "steps": steps, "created_at": now_iso()}
+        _login_sessions[tmp_id] = {"token": token, "steps": steps, "created_at": now_iso(), "_created_ts": _time.time()}
         return ApiResponse(data=QRCodeResponse(token=token, qrcode_url=msg))
     except ClientError as e:
         client_pool.remove(tmp_id)
@@ -128,8 +143,7 @@ async def list_sessions():
 @router.delete("/sessions/{account_id}", response_model=ApiResponse)
 async def logout(account_id: str):
     registry = get_registry()
-    if not registry.get(account_id):
-        raise NotFoundError("账号不存在")
-    registry.delete(account_id)
+    if not registry.delete(account_id):
+        raise NotFoundError("账号不存在或已被删除")
     client_pool.remove(account_id)
     return ApiResponse(message="已登出")

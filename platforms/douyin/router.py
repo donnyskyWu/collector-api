@@ -217,6 +217,7 @@ async def account_delete(account_id: str):
     registry = get_registry()
     if not registry.delete(account_id):
         raise NotFoundError("账号不存在")
+    _guardian.reset(account_id)
     return _ok(data={"message": "已删除"})
 
 

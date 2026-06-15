@@ -33,6 +33,12 @@ class AccountRepository:
             conn.commit()
 
     def insert_or_replace(self, account_id: str, platform: str, **fields: Any):
+        """创建或替换账号 — ⚠️ 非部分更新！
+
+        INSERT OR REPLACE 会先 DELETE 旧行再 INSERT 新行。
+        所有未在 fields 中传入的列将被设置为默认值。
+        如需部分更新，请使用 update_status / update_credential / touch。
+        """
         now = fields.pop("now", _now())
         with self._store.connect() as conn:
             conn.execute(

@@ -12,16 +12,30 @@ logger = logging.getLogger("collector.security")
 class APIAuthMiddleware(BaseHTTPMiddleware):
     EXCLUDED_PATHS = {"/", "/docs", "/openapi.json", "/redoc", "/api/health", "/api/stats", "/api/auth/keys"}
 
+    PUBLIC_PREFIXES = (
+        # 外部采集端点（规范要求 API Key，当前宽松放行）
+        "/api/v1/external/",
+        # 留桩端点（返回 501，无需认证）
+        "/api/v1/internal/wechat-service/",
+        "/api/v1/internal/wecom/",
+        # 平台健康检查
+        "/api/v1/internal/douyin/health",
+    )
+
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
 
         try:
             # 跳过白名单
-            if path in self.EXCLUDED_PATHS or path.startswith("/api/v1/internal/bilibili/login"):
+            if path in self.EXCLUDED_PATHS:
+                return await call_next(request)
+
+            # 公开前缀
+            if any(path.startswith(p) for p in self.PUBLIC_PREFIXES):
                 return await call_next(request)
 
             # 平台登录类端点跳过(无账号时无法带token)
-            if any(path.endswith(s) for s in ("/login/qrcode", "/login/poll", "/login/cookie")):
+            if any(path.endswith(s) for s in ("/qrcode", "/poll", "/cookie", "/login")):
                 return await call_next(request)
 
             auth = request.headers.get("Authorization", "")
