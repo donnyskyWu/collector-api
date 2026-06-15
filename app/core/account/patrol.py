@@ -53,8 +53,9 @@ class PatrolEngine:
         for rec in active_accounts:
             aid = rec["account_id"]
             platform = rec["platform"]
-            if rec["status"] == "circuit_broken":
-                continue
+            # active / cookie_expired / relogin_needed → 都尝试探活
+            # circuit_broken 状态目前仅存在于 Guardian 内存中（断路器），
+            # 不会写入 SQLite——因此此处不检查，避免死代码。
 
             strategy = self._strategies.get(platform)
             if not strategy:
@@ -66,6 +67,10 @@ class PatrolEngine:
                 ok = await asyncio.to_thread(strategy.keepalive, aid, credential)
                 if ok:
                     registry.touch(aid)
+                    # 恢复 active 状态 — 闭环：cookie_expired/relogin_needed 探活成功 → 自动恢复
+                    if rec.get("status") != "active":
+                        registry.mark_active(aid)
+                        logger.info("账号 %s 保活成功, 状态恢复为 active", aid)
                     count += 1
                 else:
                     if strategy.is_relogin_allowed():
