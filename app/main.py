@@ -190,5 +190,53 @@ async def api_auth_keys():
     return _ok(data=summary)
 
 
+@app.get("/api/accounts/health")
+async def api_accounts_health():
+    """账号健康仪表盘 — 每个账号的存活状态与最后保活时间"""
+    from app.core.account.registry import get_registry
+    from datetime import datetime
+    reg = get_registry()
+    now = datetime.now()
+    accounts = []
+    for a in reg.list_all():
+        last_alive = a.get("last_alive", "")
+        hours_ago = None
+        if last_alive:
+            try:
+                dt = datetime.strptime(last_alive, "%Y-%m-%d %H:%M:%S")
+                hours_ago = round((now - dt).total_seconds() / 3600, 1)
+            except ValueError:
+                pass
+        accounts.append({
+            "account_id": a["account_id"],
+            "platform": a["platform"],
+            "nickname": a.get("nickname", ""),
+            "status": a.get("status", "unknown"),
+            "last_alive": last_alive,
+            "hours_since_alive": hours_ago,
+            "alive": hours_ago is not None and hours_ago < 2,  # 2小时内探活过
+        })
+    summary = reg.health_summary()
+    return _ok(data={"summary": summary, "accounts": accounts})
+
+
+@app.get("/api/accounts/relogin")
+async def api_accounts_relogin():
+    """待重新授权的账号列表 — 聚合平台批量重登入口"""
+    from app.core.account.registry import get_registry
+    reg = get_registry()
+    needing = reg.list_needing_relogin()
+    return _ok(data={
+        "total": len(needing),
+        "accounts": [{
+            "account_id": a["account_id"],
+            "platform": a["platform"],
+            "nickname": a.get("nickname", ""),
+            "status": a.get("status", ""),
+            "last_alive": a.get("last_alive", ""),
+        } for a in needing],
+    })
+
+
 if __name__ == "__main__":
     uvicorn.run("app.main:app", host=settings.HOST, port=settings.PORT, reload=True)

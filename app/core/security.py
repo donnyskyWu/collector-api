@@ -18,6 +18,8 @@ class APIAuthMiddleware(BaseHTTPMiddleware):
         # 留桩端点（返回 501，无需认证）
         "/api/v1/internal/wechat-service/",
         "/api/v1/internal/wecom/",
+        # 账号健康仪表盘（聚合平台查询）
+        "/api/accounts/",
         # 平台健康检查
         "/api/v1/internal/douyin/health",
     )
