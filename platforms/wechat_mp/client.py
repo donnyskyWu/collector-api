@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 import time
@@ -224,12 +225,109 @@ def get_articles_list(
     return {"total": total, "list": articles, "has_more": (begin + count) < total}
 
 
+def get_publish_list(
+    session: dict[str, str] | None = None,
+    begin: int = 0,
+    end: int = 5,
+    publish_type: str = "101_1",
+) -> dict[str, Any]:
+    """获取自己公众号的发表记录（发表记录列表）
+
+    调用微信后台 /cgi-bin/appmsgpublish 接口，
+    返回已发布的文章列表（含标题、链接、阅读量等）。
+    注意：此接口获取的是自己的发表记录，非其他公众号数据。
+    """
+    if session is None:
+        session = get_session_or_raise()
+    token = session["token"]
+    cookie = session["cookie"]
+
+    params: dict[str, Any] = {
+        "sub": "list",
+        "begin": str(begin),
+        "end": str(end),
+        "type": publish_type,
+        "free_publish_type": 1,
+        "sub_action": "list_ex",
+        "token": token,
+        "lang": "zh_CN",
+        "f": "json",
+        "ajax": "1",
+    }
+    payload = _safe_request("/cgi-bin/appmsgpublish", params, cookie)
+
+    # 微信返回的 publish_page 是 JSON 字符串，需要二次解析
+    publish_page_raw = payload.get("publish_page", "{}")
+    if isinstance(publish_page_raw, str):
+        try:
+            publish_page = json.loads(publish_page_raw)
+        except (json.JSONDecodeError, TypeError):
+            publish_page = {}
+    else:
+        publish_page = publish_page_raw or {}
+
+    total_count = int(publish_page.get("total_count", 0) or 0)
+    publish_list_raw = publish_page.get("publish_list", [])
+    if not isinstance(publish_list_raw, list):
+        publish_list_raw = []
+
+    articles = []
+    for item in publish_list_raw:
+        if not isinstance(item, dict):
+            continue
+        # publish_info 也是 JSON 字符串
+        publish_info_raw = item.get("publish_info", "{}")
+        if isinstance(publish_info_raw, str):
+            try:
+                publish_info = json.loads(publish_info_raw)
+            except (json.JSONDecodeError, TypeError):
+                publish_info = {}
+        else:
+            publish_info = publish_info_raw or {}
+
+        # 从 appmsgex 中提取文章信息
+        appmsgex = publish_info.get("appmsgex", [])
+        if not isinstance(appmsgex, list):
+            appmsgex = []
+
+        for msg in appmsgex:
+            if not isinstance(msg, dict):
+                continue
+            update_time = int(msg.get("update_time", 0) or 0)
+            sent_time = int(publish_info.get("sent_info", {}).get("time", 0) or 0)
+            articles.append({
+                "title": safe_text(msg.get("title")),
+                "link": safe_text(msg.get("link")),
+                "cover": safe_text(msg.get("cover")),
+                "digest": safe_text(msg.get("digest")),
+                "author": safe_text(msg.get("author_name")),
+                "publish_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(sent_time)) if sent_time else "",
+                "update_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(update_time)) if update_time else "",
+                "is_original": int(msg.get("copyright_type", 0) or 0) == 1,
+                "is_deleted": bool(msg.get("is_deleted", False)),
+                "album_title": safe_text(msg.get("appmsg_album_infos", [{}])[0].get("title", "") if msg.get("appmsg_album_infos") else ""),
+                "appmsgid": msg.get("appmsgid", ""),
+                "itemidx": msg.get("itemidx", 1),
+            })
+
+    return {
+        "total_count": total_count,
+        "masssend_count": int(publish_page.get("masssend_count", 0) or 0),
+        "publish_count": int(publish_page.get("publish_count", 0) or 0),
+        "is_admin": bool(payload.get("is_admin", False)),
+        "articles": articles,
+    }
+
+
 def download_article(
     url: str,
     session: dict[str, str] | None = None,
     force_browser: bool = False,
 ) -> dict[str, Any]:
-    """下载单篇文章（使用 curl_cffi，无需长时间等待，不调用浏览器）"""
+    """下载单篇文章
+
+    策略：优先 curl_cffi（快），新版 Vue 页面无 #js_content 时自动降级到 Playwright
+    """
     if session is None:
         session = get_session_or_raise()
     if not url:
@@ -237,13 +335,11 @@ def download_article(
                 "publish_time": "", "summary": "", "content_text": "",
                 "content_blocks": [], "image_urls": [], "error": "缺少文章 URL"}
 
-    # 直接使用 curl_cffi 获取，不走 collect_single_article（避免 Playwright 冲突）
     cookie = safe_text(session.get("cookie", ""))
-    try:
-        from .scraper import fetch_article_html_via_curl_cffi, parse_wechat_article_html, normalize_content_blocks  # type: ignore[attr-defined]
-        html = fetch_article_html_via_curl_cffi(url, cookie=cookie)
-        article = parse_wechat_article_html(html, url)
-        if article.get("content_text") or article.get("content_blocks"):
+    from .scraper import fetch_article_html_via_curl_cffi, parse_wechat_article_html, normalize_content_blocks, fetch_article_html_via_browser  # type: ignore[attr-defined]
+
+    def _build_response(article: dict, success: bool, error_msg: str = None) -> dict:
+        if success:
             return {
                 "success": True,
                 "url": safe_text(article.get("url")),
@@ -258,10 +354,28 @@ def download_article(
             }
         return {"success": False, "url": url, "title": "", "author": "",
                 "publish_time": "", "summary": "", "content_text": "",
-                "content_blocks": [], "image_urls": [], "error": "正文内容为空"}
+                "content_blocks": [], "image_urls": [], "error": error_msg}
+
+    # Step 1: curl_cffi（快速，无需浏览器）
+    if not force_browser:
+        try:
+            html = fetch_article_html_via_curl_cffi(url, cookie=cookie)
+            # 检测是否为 Vue 渲染页面（旧版有 #js_content / rich_media_content）
+            has_old_content = "#js_content" in html or "rich_media_content" in html
+            if has_old_content:
+                article = parse_wechat_article_html(html, url)
+                if article.get("content_text") or article.get("content_blocks"):
+                    return _build_response(article, success=True)
+            # 新版页面 — 降级到浏览器
+        except Exception:
+            pass  # curl_cffi 失败，降级到浏览器
+
+    # Step 2: Playwright 浏览器渲染（支持 Vue 动态加载页面）
+    try:
+        html = fetch_article_html_via_browser(url, cookie=cookie, headless=True, stealth=True)
+        article = parse_wechat_article_html(html, url)
+        if article.get("content_text") or article.get("content_blocks"):
+            return _build_response(article, success=True)
+        return _build_response(article, success=False, error_msg="正文内容为空")
     except Exception as exc:
-        err_msg = str(exc)
-        # 不降级到浏览器渲染，直接返回错误
-        return {"success": False, "url": url, "title": "", "author": "",
-                "publish_time": "", "summary": "", "content_text": "",
-                "content_blocks": [], "image_urls": [], "error": err_msg}
+        return _build_response({}, success=False, error_msg=str(exc))

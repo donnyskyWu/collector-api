@@ -24,6 +24,13 @@ async def get_download_links(note_url: str) -> dict:
     Returns:
         {"files": [{"url": str, "filename": str, "type": "image"|"video"}]}
     """
+    # P0-7: SSRF 校验 (host 白名单 + 私网 IP 拒绝)
+    try:
+        from app.core.ssrf import validate_share_url
+        note_url = validate_share_url(note_url, "xiaohongshu")
+    except Exception as e:
+        return {"files": [], "_error": f"URL 校验失败: {e}"}
+
     # 提取 note_id + xsec_token
     note_id, xsec_token = _extract_note_params(note_url)
     if not note_id:

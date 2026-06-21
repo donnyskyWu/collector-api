@@ -16,9 +16,15 @@ def create_qc_code(url: str, save_img: bool = False, save_img_filename: str = "q
     if save_img:
         img = qr.make_image(fill_color="black", back_color="white")
         img.save(save_img_filename)
-    
-    # Print to console
-    qr.print_ascii()
+
+    # Print to console (best-effort): some Windows consoles use a GBK code page
+    # that cannot encode the no-break space / box chars print_ascii emits, which
+    # would raise UnicodeEncodeError and abort the whole login flow. The QR URL
+    # is returned to the caller regardless, so console output is non-essential.
+    try:
+        qr.print_ascii()
+    except (UnicodeEncodeError, OSError):
+        pass
 
 
 def is_within_days(days: int, new_timestamp: float, old_timestamp: float) -> bool:

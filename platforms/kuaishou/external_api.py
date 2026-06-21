@@ -41,7 +41,41 @@ APP_UA = (
     "Version/16.6 Mobile/15E148 Safari/604.1"
 )
 DOMAIN_WWW = "https://www.kuaishou.com"
-COOKIE = os.environ.get("KUAI_SHOU_COOKIE", "")
+# cookie 文件默认写到 DATA_DIR (env 可覆盖)
+# 避免写源码目录 (Linux 容器只读 / pip install 后会失败)
+_DEFAULT_DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "data"))
+COOKIE_FILE = os.environ.get(
+    "KUAI_SHOU_COOKIE_FILE",
+    os.path.join(_DEFAULT_DATA_DIR, "kuaishou_cookies.json"),
+)
+
+
+def _build_cookie_jar() -> httpx.Cookies:
+    """构建 httpx Cookies 对象，优先级：环境变量 > 持久化文件"""
+    jar = httpx.Cookies()
+    env_val = os.environ.get("KUAI_SHOU_COOKIE", "")
+    if env_val:
+        for item in env_val.split(";"):
+            item = item.strip()
+            if "=" in item:
+                k, v = item.split("=", 1)
+                jar.set(k.strip(), v.strip(), domain=".kuaishou.com", path="/")
+        return jar
+    if os.path.exists(COOKIE_FILE):
+        try:
+            with open(COOKIE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            for c in data.get("cookies", []):
+                jar.set(c["name"], c["value"], domain=c.get("domain", ".kuaishou.com"), path=c.get("path", "/"))
+        except (json.JSONDecodeError, KeyError):
+            pass
+    return jar
+
+
+def _has_cookie() -> bool:
+    if os.environ.get("KUAI_SHOU_COOKIE", ""):
+        return True
+    return os.path.exists(COOKIE_FILE)
 
 # ── 统一响应壳 ────────────────────────────────────────────
 
@@ -226,6 +260,13 @@ def _to_user_video(feed: dict) -> dict:
 
 
 async def parse_from_share_url(share_url: str) -> dict:
+    # P0-7: SSRF 校验 — host 白名单 + 私网 IP 拒绝
+    try:
+        from app.core.ssrf import validate_share_url
+        share_url = validate_share_url(share_url, "kuaishou")
+    except Exception as e:
+        return _err(40004, f"URL 校验失败: {e}")
+
     async with httpx.AsyncClient(follow_redirects=False, timeout=15) as client:
         r1 = await client.get(
             share_url,
@@ -237,7 +278,13 @@ async def parse_from_share_url(share_url: str) -> dict:
         if not loc.startswith("http"):
             loc = f"{DOMAIN_WWW}{loc}"
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15) as client:
+        # P0-7: 二次请求 location 也必须校验,防 redirect 到外网/内网
+        try:
+            from app.core.ssrf import validate_share_url
+            loc = validate_share_url(loc, "kuaishou")
+        except Exception as e:
+            return _err(40004, f"redirect URL 校验失败: {e}")
         r2 = await client.get(
             loc,
             headers={"User-Agent": APP_UA, "Referer": "https://v.kuaishou.com/"},
@@ -262,17 +309,18 @@ async def parse_from_share_url(share_url: str) -> dict:
 
 
 async def get_user_works(user_id: str, cursor: str = "", max_pages: int = 5) -> dict:
-    if not COOKIE:
-        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量")
+    if not _has_cookie():
+        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量 或 配置 kuaishou_cookies.json")
 
     h = {
         "User-Agent": PC_UA, "Content-Type": "application/json",
         "Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9",
         "Origin": DOMAIN_WWW,
-        "Referer": f"{DOMAIN_WWW}/new-reco?source=NewReco", "Cookie": COOKIE,
+        "Referer": f"{DOMAIN_WWW}/new-reco?source=NewReco",
     }
     all_videos = []
-    async with httpx.AsyncClient(timeout=15) as client:
+    jar = _build_cookie_jar()
+    async with httpx.AsyncClient(timeout=15, cookies=jar) as client:
         for _ in range(max_pages):
             r = await client.post(
                 f"{DOMAIN_WWW}/rest/v/profile/feed", headers=h,
@@ -304,14 +352,13 @@ async def get_user_works(user_id: str, cursor: str = "", max_pages: int = 5) -> 
 
 
 async def search(keyword: str, page: str = "1") -> dict:
-    if not COOKIE:
-        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量")
+    if not _has_cookie():
+        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量 或 配置 kuaishou_cookies.json")
 
     h = {
         "User-Agent": PC_UA, "Content-Type": "application/json",
         "Accept": "application/json", "Origin": DOMAIN_WWW,
-        "Referer": f"{DOMAIN_WWW}/search/vision?searchKey={quote(keyword)}",
-        "Cookie": COOKIE,
+        "Referer": f"{DOMAIN_WWW}/search/vision?searchKey={quote(keyword, safe='')}",
     }
     gql = """
     query Search($kw: String!, $pg: String!) {
@@ -333,7 +380,7 @@ async def search(keyword: str, page: str = "1") -> dict:
       }
     }
     """
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(timeout=15, cookies=_build_cookie_jar()) as client:
         r = await client.post(
             f"{DOMAIN_WWW}/graphql", headers=h,
             json={"query": gql, "variables": {"kw": keyword, "pg": page}},
@@ -417,8 +464,8 @@ async def video_download(video_url: str, quality: str = "hd") -> dict:
 
 
 def _main():
-    if not COOKIE:
-        print("⚠️  未设置 KUAI_SHOU_COOKIE，user-works 和 search 需要 Cookie\n")
+    if not _has_cookie():
+        print("⚠️  未设置 KUAI_SHOU_COOKIE 且无 kuaishou_cookies.json，search 和 user-works 将不可用\n")
 
     if len(sys.argv) < 3:
         print("用法:")

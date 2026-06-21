@@ -30,7 +30,7 @@ def _now() -> str:
 # ─── Cookie 存储 ─────────────────────────────────────────────
 
 def save_cookie(cookie_str: str, user_info: dict | None = None) -> dict:
-    """保存扫码登录后的 Cookie 到本地"""
+    """保存扫码登录后的 Cookie 到本地 + 同步写入 Registry"""
     _ensure_dir()
     session = {
         "cookie": cookie_str,
@@ -38,6 +38,7 @@ def save_cookie(cookie_str: str, user_info: dict | None = None) -> dict:
         "saved_at": _now(),
     }
     SESSION_PATH.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+    _sync_to_registry("bilibili", {"cookie": cookie_str}, user_info or {})
     return session
 
 
@@ -86,7 +87,7 @@ def _save_auth_db(db: dict[str, Any]):
 
 
 def create_auth_key(cookie_str: str, user_info: dict | None = None) -> str:
-    """登录成功后生成 auth_key，关联 Cookie"""
+    """登录成功后生成 auth_key，关联 Cookie + 同步写入 Registry"""
     auth_key = secrets.token_hex(16)
     expires_at = (datetime.now() + timedelta(days=SESSION_EXPIRE_DAYS)).isoformat()
     db = _load_auth_db()
@@ -98,7 +99,23 @@ def create_auth_key(cookie_str: str, user_info: dict | None = None) -> str:
         "last_used_at": _now(),
     }
     _save_auth_db(db)
+    _sync_to_registry("bilibili", {"cookie": cookie_str}, user_info or {})
     return auth_key
+
+
+def _sync_to_registry(platform: str, credential: dict, identity: dict):
+    """将凭证同步写入统一账号 Registry（幂等，按 cookie 去重）"""
+    try:
+        from app.core.account.registry import get_registry
+        reg = get_registry()
+        for acct in reg.list_by_platform(platform):
+            cred = reg.get_credential(acct["account_id"])
+            if cred and cred.get("cookie") == credential.get("cookie"):
+                return  # 已存在相同 cookie 的账号，跳过
+        nickname = identity.get("uname", identity.get("nickname", "")) or platform
+        reg.create(platform, credential, identity=identity, nickname=nickname)
+    except Exception:
+        pass  # Registry 同步失败不影响主流程
 
 
 def get_cookie_by_auth_key(auth_key: str) -> str | None:

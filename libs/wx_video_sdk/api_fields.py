@@ -38,6 +38,7 @@ class WxVApiFields:
         prefix = "/statistic"
         live_total_data = prefix + "/live_total_data"
         fans_trend = prefix + "/fans_trend"
+        fans_portrait = prefix + "/fans_portrait"
         new_post_total_data = prefix + "/new_post_total_data"
         get_finder_total_statics = prefix + "/get-finder-total-statics"
 

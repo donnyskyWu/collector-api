@@ -1,0 +1,83 @@
+# P0-5: 防止敏感数据/开发残留进入 Docker 镜像
+
+# Git / 编辑器
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+.DS_Store
+*.swp
+*.swo
+
+# Python
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
+.venv
+venv
+env
+*.egg-info
+.mypy_cache
+.pytest_cache
+.ruff_cache
+
+# Node (Spider_XHS 第三方库)
+node_modules
+**/node_modules
+npm-debug.log
+
+# 环境与凭据 (P0-5: 关键 — 这些绝不能进镜像)
+.env
+.env.*
+*.env
+api_token
+*.pem
+*.key
+*.crt
+data/accounts.db
+data/accounts.db-*
+data/webhook_dlq.jsonl
+data/pending_credentials
+data/cookies/
+data/screenshots/
+
+# 数据/日志 (运行时生成,挂载 volume 即可)
+data/logs/
+data/accounts/
+data/*.db
+data/*.json
+platforms/*/data/
+platforms/*/kuaishou_cookies.json
+platforms/kuaishou/kuaishou_cookies.json
+platforms/wechat_mp/data/
+
+# 第三方库源码 (大体积,且镜像里 npm install 会重建)
+libs/Spider_XHS-master/node_modules
+libs/wx_video_sdk/build
+libs/wx_video_sdk/.cargo
+
+# 测试/调试 (含真实 cookie)
+tests/
+tools/
+tests/debug_*.py
+tests/verify_*.py
+verify_*.py
+debug_*.py
+
+# 日志
+*.log
+logs/
+
+# 文档 (开发用,不需要进镜像)
+docs/
+*.md
+!README.md
+LICENSE
+
+# Docker 自身
+Dockerfile
+.dockerignore
+docker-compose*.yml

@@ -8,6 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Header, HTTPException, Query
 
 from app.core.account.registry import get_registry
+from app.models.common import ok
 from app.core.exceptions import AuthError, UpstreamError
 
 from .client import BilibiliClient
@@ -31,13 +32,7 @@ router = APIRouter(prefix="/api/v1/internal/bilibili", tags=["B站"])
 
 # ─── 内部工具 ────────────────────────────────────────────────
 
-def _now_ms() -> int:
-    return int(time_module.time() * 1000)
 
-
-def _ok(data=None, request_id="", message="success"):
-    return {"code": 0, "message": message, "data": data,
-            "request_id": request_id, "timestamp": _now_ms()}
 
 
 def _resolve_cookie(auth_key: str | None = None,
@@ -130,7 +125,7 @@ async def generate_qrcode():
         qrcode_url = data.get("url", "")
         # 使用 qrserver 生成二维码图片
         qr_image = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={quote(qrcode_url)}"
-        return _ok(data=LoginQRCodeResponse(
+        return ok(data=LoginQRCodeResponse(
             qrcode_key=qrcode_key,
             qrcode_url=qrcode_url,
             qrcode_image=qr_image,
@@ -162,14 +157,14 @@ async def poll_login(
             # 保存 Cookie 并生成 auth_key
             save_cookie(cookie_str, user_info)
             auth_key = create_auth_key(cookie_str, user_info)
-            return _ok(data=LoginPollResponse(
+            return ok(data=LoginPollResponse(
                 status="confirmed",
                 message="登录成功",
                 auth_key=auth_key,
                 user_info=user_info,
             ).model_dump())
 
-        return _ok(data=LoginPollResponse(status=status, message=message or "").model_dump())
+        return ok(data=LoginPollResponse(status=status, message=message or "").model_dump())
     except Exception as e:
         raise UpstreamError(f"轮询扫码状态失败: {e}")
 
@@ -188,8 +183,8 @@ async def get_my_info(
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         info = await client.get_self_info()
         if info:
-            return _ok(data=UserInfoResponse(**info).model_dump())
-        return _ok(data={"logged_in": False, "message": "未登录，请先扫码"})
+            return ok(data=UserInfoResponse(**info).model_dump())
+        return ok(data={"logged_in": False, "message": "未登录，请先扫码"})
     except Exception as e:
         raise UpstreamError(f"获取用户信息失败: {e}")
 
@@ -207,7 +202,7 @@ async def get_user_info(
     try:
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         data = await client.get_user_info(mid)
-        return _ok(data=UserInfoResponse(
+        return ok(data=UserInfoResponse(
             mid=data.get("mid", mid),
             name=data.get("name", ""),
             face=data.get("face", ""),
@@ -262,7 +257,7 @@ async def get_my_videos(
                 tname=v.get("tname", ""),
             ) for v in vlist
         ]
-        return _ok(data=UserVideosResponse(
+        return ok(data=UserVideosResponse(
             mid=mid, name=info.get("name", ""), face=info.get("face", ""),
             total=page_data.get("count", 0), pn=pn, ps=ps, items=items,
         ).model_dump())
@@ -309,7 +304,7 @@ async def get_user_videos(
             ) for v in vlist
         ]
 
-        return _ok(data=UserVideosResponse(
+        return ok(data=UserVideosResponse(
             mid=mid,
             name=page_data.get("name", ""),
             face=page_data.get("face", ""),
@@ -336,7 +331,7 @@ async def get_popular(
     try:
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         items = await client.get_popular()
-        return _ok(data=PopularListResponse(
+        return ok(data=PopularListResponse(
             items=[_video_summary(v) for v in items], total=len(items),
         ).model_dump())
     except Exception as e:
@@ -379,7 +374,7 @@ async def get_video_detail(
             reply_count = rc.get("count", 0) if isinstance(rc, dict) else int(rc)
         except Exception:
             reply_count = 0
-        return _ok(data=VideoDetailResponse(
+        return ok(data=VideoDetailResponse(
             bvid=raw["bvid"], aid=raw["aid"],
             title=raw.get("title", ""), pic=raw.get("pic", ""),
             description=raw.get("desc", ""),
@@ -421,7 +416,7 @@ async def search_user(
                 level=u.get("level", 0),
             ) for u in result_list
         ]
-        return _ok(data=SearchUserResponse(
+        return ok(data=SearchUserResponse(
             keyword=keyword, items=items,
             total=raw.get("numResults", len(items)),
         ).model_dump())
@@ -445,7 +440,7 @@ async def search_videos(
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         raw = await client.search_videos(keyword, page, page_size)
         result_list: list[dict] = raw.get("result", [])
-        return _ok(data=SearchResponse(
+        return ok(data=SearchResponse(
             keyword=keyword, page=page, pagesize=page_size,
             num_results=raw.get("numResults", 0),
             num_pages=raw.get("numPages", 0),
@@ -471,7 +466,7 @@ async def get_related_videos(
     try:
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         items = await client.get_related_videos(bvid)
-        return _ok(data=RelatedVideosResponse(items=[_video_summary(v) for v in items]).model_dump())
+        return ok(data=RelatedVideosResponse(items=[_video_summary(v) for v in items]).model_dump())
     except Exception as e:
         raise UpstreamError(f"获取相关视频失败: {e}")
 
@@ -491,7 +486,7 @@ async def get_popular_series(
     try:
         client = _make_client(cookie=cookie, auth_key=auth_key, account_id=account_id)
         items = await client.get_popular_series_list()
-        return _ok(data=SeriesListResponse(items=[SeriesItem(**s) for s in items]).model_dump())
+        return ok(data=SeriesListResponse(items=[SeriesItem(**s) for s in items]).model_dump())
     except Exception as e:
         raise UpstreamError(f"获取热门系列失败: {e}")
 
@@ -546,7 +541,7 @@ async def get_playurl(
                     base_url=d.get("url", ""),
                     backup_urls=d.get("backup_url", []),
                 ))
-        return _ok(data=PlayUrlResponse(
+        return ok(data=PlayUrlResponse(
             bvid=bvid, aid=raw.get("aid", 0), cid=cid,
             quality=raw.get("quality", 0),
             quality_desc=(raw.get("accept_description") or [""])[0],
@@ -613,7 +608,7 @@ async def get_all_playurls(
                 video_streams=vs, audio_streams=audios,
                 duration=raw.get("timelength", 0) // 1000,
             ))
-        return _ok(data=PlayUrlsBatchResponse(bvid=bvid, aid=aid, total=len(items), pages=items).model_dump())
+        return ok(data=PlayUrlsBatchResponse(bvid=bvid, aid=aid, total=len(items), pages=items).model_dump())
     except Exception as e:
         raise UpstreamError(f"获取批量下载地址失败: {e}")
 
@@ -656,6 +651,6 @@ async def get_subtitles(
                     for l in lines_raw
                 ],
             ))
-        return _ok(data=[r.model_dump() for r in results])
+        return ok(data=[r.model_dump() for r in results])
     except Exception as e:
         raise UpstreamError(f"获取字幕失败: {e}")

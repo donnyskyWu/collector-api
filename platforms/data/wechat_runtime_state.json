@@ -1,0 +1,21 @@
+{
+  "accounts": {
+    "微信派": {
+      "account_name": "微信派",
+      "nickname": "微信派",
+      "alias": "wx-pai",
+      "fakeid": "MjM5NjM4MDAxMg==",
+      "match_type": "exact",
+      "updated_at": "2026-06-15 21:23:26"
+    },
+    "测试公众号": {
+      "account_name": "测试公众号",
+      "nickname": "测试公众号",
+      "alias": "",
+      "fakeid": "MzIyMzMxOTkwNg==",
+      "match_type": "exact",
+      "updated_at": "2026-06-17 21:56:02"
+    }
+  },
+  "cooldowns": {}
+}

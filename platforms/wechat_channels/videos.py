@@ -98,7 +98,7 @@ async def video_stats(
     ))
 
 
-@router.get("/videos/{export_id}", response_model=ApiResponse[VideoDetail])
+@router.get("/videos/{export_id:path}", response_model=ApiResponse[VideoDetail])
 async def get_video_detail(
     export_id: str,
     account_id: str = Query(..., description="所属账号 ID"),

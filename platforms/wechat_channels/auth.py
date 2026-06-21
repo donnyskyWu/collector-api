@@ -59,7 +59,7 @@ async def get_qrcode():
             raise UpstreamError(f"获取二维码失败: {msg}")
         token = getattr(client.client, "token", "") if client.client else ""
         _login_sessions[tmp_id] = {"token": token, "steps": steps, "created_at": now_iso(), "_created_ts": _time.time()}
-        return ApiResponse(data=QRCodeResponse(token=token, qrcode_url=msg))
+        return ApiResponse(data=QRCodeResponse(session_id=tmp_id, token=token, qrcode_url=msg))
     except ClientError as e:
         client_pool.remove(tmp_id)
         raise UpstreamError(str(e))

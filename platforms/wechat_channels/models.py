@@ -21,6 +21,7 @@ class ApiResponse(BaseModel, Generic[T]):
 
 class QRCodeResponse(BaseModel):
     """获取二维码返回"""
+    session_id: str = Field("", description="登录会话ID, 轮询 /auth/status 时回传")
     token: str = Field(description="微信登录 token")
     qrcode_url: str = Field(description="二维码完整 URL")
 
@@ -73,6 +74,7 @@ class AccountStats(BaseModel):
 class VideoItem(BaseModel):
     """视频条目"""
     export_id: str = Field(description="视频 exportId")
+    object_id: str = Field("", description="视频 objectId")
     title: str = Field("", description="视频标题")
     description: str = Field("", description="视频描述")
     create_time: str = Field("", description="创建时间")
@@ -81,8 +83,16 @@ class VideoItem(BaseModel):
     fav_count: int = Field(0, description="收藏数")
     comment_count: int = Field(0, description="评论数")
     forward_count: int = Field(0, description="转发数")
+    follow_count: int = Field(0, description="作品带来的涨粉数")
+    full_play_rate: float = Field(0.0, description="完播率(0~1)")
+    avg_play_time_sec: float = Field(0.0, description="平均播放时长(秒)")
     cover_url: Optional[str] = Field(None, description="封面图 URL")
+    thumb_url: Optional[str] = Field(None, description="缩略图 URL")
     video_url: Optional[str] = Field(None, description="视频下载地址")
+    duration: int = Field(0, description="视频时长(秒)")
+    width: int = Field(0, description="宽")
+    height: int = Field(0, description="高")
+    file_size: int = Field(0, description="文件大小(字节)")
 
 
 class VideoListResponse(BaseModel):
@@ -95,6 +105,7 @@ class VideoListResponse(BaseModel):
 class VideoDetail(BaseModel):
     """单条视频详情"""
     export_id: str = Field(description="视频 exportId")
+    object_id: str = Field("", description="视频 objectId")
     title: str = Field("", description="视频标题")
     description: str = Field("", description="视频描述")
     create_time: str = Field("", description="创建时间")
@@ -103,8 +114,16 @@ class VideoDetail(BaseModel):
     fav_count: int = Field(0, description="收藏数")
     comment_count: int = Field(0, description="评论数")
     forward_count: int = Field(0, description="转发数")
+    follow_count: int = Field(0, description="作品带来的涨粉数")
+    full_play_rate: float = Field(0.0, description="完播率(0~1)")
+    avg_play_time_sec: float = Field(0.0, description="平均播放时长(秒)")
     cover_url: Optional[str] = Field(None, description="封面图 URL")
+    thumb_url: Optional[str] = Field(None, description="缩略图 URL")
     video_url: Optional[str] = Field(None, description="视频下载地址")
+    duration: int = Field(0, description="视频时长(秒)")
+    width: int = Field(0, description="宽")
+    height: int = Field(0, description="高")
+    file_size: int = Field(0, description="文件大小(字节)")
     comments: list[CommentItem] = Field(default_factory=list, description="评论列表")
 
 

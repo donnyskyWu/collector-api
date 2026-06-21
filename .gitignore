@@ -5,3 +5,23 @@ __pycache__/
 data/*.db
 data/**/*.json
 *.log
+
+# 凭据/账号相关 (P0-5: 防止 cookie/token 入库)
+platforms/*/kuaishou_cookies.json
+platforms/*/data/
+data/accounts.db
+data/accounts.db-*
+data/webhook_dlq.jsonl
+data/pending_credentials/
+data/cookies/
+data/screenshots/
+data/logs/*.log.*
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+
+# 测试/调试脚本 (包含真实账号/cookie)
+tests/debug_*.py
+tests/verify_*.py

@@ -198,8 +198,20 @@ class _ManagedClient:
             _channels_guardian.record_failure(self.account_id)
             raise ClientError(f"未知错误: {e}")
 
-    def get_video_list(self, page_size: int = 20) -> list[dict]:
-        return self._call("get_video_list", pageSize=page_size)
+    def get_video_list(self, page_size: int = 20, last_buff: str = "") -> list[dict]:
+        return self._call("get_video_list", pageSize=page_size, lastBuff=last_buff)
+
+    def get_video_page(self, page_size: int = 20, last_buff: str = "") -> dict:
+        return self._call("get_video_page", pageSize=page_size, lastBuff=last_buff)
+
+    def get_account_profile(self) -> dict:
+        return self._call("get_finder_info")
+
+    def get_fans_total(self) -> int:
+        return self._call("get_fans_total")
+
+    def get_fans_portrait(self) -> dict:
+        return self._call("get_fans_portrait")
 
     def get_comment_list(self, export_id: str) -> list[dict]:
         return self._call("get_comment_list", export_id=export_id)
@@ -258,15 +270,23 @@ client_pool = ClientPool()
 # ── 转换函数 ──────────────────────────────────────────────────
 
 def _video_to_item(video: dict) -> dict:
-    desc = video.get("desc", {})
-    cover_url = None
-    try:
+    desc = video.get("desc", {}) or {}
+    # 媒体信息: desc.media[0] 含视频下载地址(url)/封面(coverUrl)/缩略图(thumbUrl)/时长等
+    media_list = desc.get("media", []) if isinstance(desc.get("media"), list) else []
+    media = media_list[0] if media_list else {}
+    video_url = media.get("url") or None
+    cover_url = media.get("coverUrl") or ""
+    if not cover_url:
         ci = desc.get("coverUrl", {})
-        cover_url = ci.get("url", "") if isinstance(ci, dict) else (ci if isinstance(ci, str) else None)
-    except Exception:
-        pass
+        cover_url = ci.get("url", "") if isinstance(ci, dict) else (ci if isinstance(ci, str) else "")
+    thumb_url = media.get("thumbUrl") or ""
+    try:
+        file_size = int(media.get("fileSize", 0) or 0)
+    except (ValueError, TypeError):
+        file_size = 0
     return {
         "export_id": video.get("exportId", ""),
+        "object_id": video.get("objectId", ""),
         "title": desc.get("description", "未命名视频"),
         "description": desc.get("description", ""),
         "create_time": parse_timestamp(video.get("createTime", 0)) if video.get("createTime") else "",
@@ -275,8 +295,18 @@ def _video_to_item(video: dict) -> dict:
         "fav_count": video.get("favCount", 0),
         "comment_count": video.get("commentCount", 0),
         "forward_count": video.get("forwardCount", 0),
+        # 进阶互动指标
+        "follow_count": video.get("followCount", 0),          # 该作品带来的涨粉
+        "full_play_rate": video.get("fullPlayRate", 0),       # 完播率(千分比)
+        "avg_play_time_sec": video.get("avgPlayTimeSec", 0),  # 平均播放时长(秒)
+        # 媒体/下载
         "cover_url": cover_url or "",
-        "video_url": None,
+        "thumb_url": thumb_url,
+        "video_url": video_url,
+        "duration": media.get("videoPlayLen", 0) or 0,
+        "width": media.get("width", 0) or 0,
+        "height": media.get("height", 0) or 0,
+        "file_size": file_size,
     }
 
 

@@ -3,7 +3,7 @@ import logging
 import time as time_module
 from fastapi import APIRouter, HTTPException, Query
 
-from app.models.common import ApiResponse
+from app.models.common import ApiResponse, ok
 from app.core.exceptions import ParamError, UpstreamError, RestrictedError
 from .external_api import parse_from_share_url, video_download, search, get_user_works
 from .internal_api import KuaishouInternalClient
@@ -14,17 +14,14 @@ internal_router = APIRouter(prefix="/api/v1/internal/kuaishou", tags=["快手-�
 external_router = APIRouter(prefix="/api/v1/external/kuaishou", tags=["快手-外部"])
 
 
-def _now_ms() -> int:
-    return int(time_module.time() * 1000)
 
-
-def _ok(data=None, message="success"):
-    return {"code": 0, "message": message, "data": data, "request_id": "", "timestamp": _now_ms()}
 
 
 # ═══════════ External endpoints ═══════════
 
-@external_router.get("/parse-video")
+@external_router.get("/parse-video",
+    summary="解析快手视频分享链接",
+)
 async def api_parse_video(
     video_url: str = Query("", description="快手分享URL"),
     photo_id: str = Query("", description="视频photoId"),
@@ -37,12 +34,14 @@ async def api_parse_video(
             result = await parse_from_share_url(video_url)
         else:
             raise ParamError("photo_id方式暂未支持")
-        return _ok(data=result)
+        return ok(data=result)
     except Exception as e:
         raise UpstreamError(f"快手解析失败: {e}")
 
 
-@external_router.get("/video-download")
+@external_router.get("/video-download",
+    summary="获取视频无水印下载地址",
+)
 async def api_video_download(
     video_url: str = Query(..., description="快手视频分享URL"),
     quality: str = Query("hd", description="画质"),
@@ -50,12 +49,14 @@ async def api_video_download(
     """获取视频无水印下载地址"""
     try:
         result = await video_download(video_url, quality)
-        return _ok(data=result)
+        return ok(data=result)
     except Exception as e:
         raise UpstreamError(f"快手下载失败: {e}")
 
 
-@external_router.get("/search-video")
+@external_router.get("/search-video",
+    summary="搜索快手视频",
+)
 async def api_search_video(
     keyword: str = Query(..., description="搜索关键字"),
     cursor: str = Query("", description="分页游标"),
@@ -65,12 +66,14 @@ async def api_search_video(
     try:
         page = cursor if cursor else "1"
         result = await search(keyword, page)
-        return _ok(data=result)
+        return ok(data=result)
     except Exception as e:
         raise UpstreamError(f"快手搜索失败: {e}")
 
 
-@external_router.get("/user-videos")
+@external_router.get("/user-videos",
+    summary="获取用户作品列表",
+)
 async def api_user_videos(
     user_id: str = Query(..., description="快手userEid"),
     cursor: str = Query("", description="分页游标"),
@@ -79,14 +82,16 @@ async def api_user_videos(
     """获取快手用户作品列表"""
     try:
         result = await get_user_works(user_id, cursor)
-        return _ok(data=result)
+        return ok(data=result)
     except Exception as e:
         raise UpstreamError(f"快手用户作品获取失败: {e}")
 
 
 # ═══════════ Internal endpoints ═══════════
 
-@internal_router.get("/follower-stats")
+@internal_router.get("/follower-stats",
+    summary="快手粉丝统计",
+)
 async def api_follower_stats(account_id: str = Query(..., description="账号ID")):
     """快手粉丝统计"""
     try:
@@ -99,14 +104,16 @@ async def api_follower_stats(account_id: str = Query(..., description="账号ID"
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_follower_stats()
-            return _ok(data=result)
+            return ok(data=result)
         finally:
             await client.close()
     except Exception as e:
         raise UpstreamError(f"快手粉丝统计失败: {e}")
 
 
-@internal_router.get("/follower-list")
+@internal_router.get("/follower-list",
+    summary="快手粉丝列表",
+)
 async def api_follower_list(
     account_id: str = Query(..., description="账号ID"),
     cursor: str = Query("", description="分页游标"),
@@ -123,14 +130,16 @@ async def api_follower_list(
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_follower_list(cursor, page_size)
-            return _ok(data=result)
+            return ok(data=result)
         finally:
             await client.close()
     except Exception as e:
         raise UpstreamError(f"快手粉丝列表失败: {e}")
 
 
-@internal_router.get("/video-list")
+@internal_router.get("/video-list",
+    summary="快手创作者后台作品列表",
+)
 async def api_video_list(
     account_id: str = Query(..., description="账号ID"),
     cursor: str = Query("", description="分页游标"),
@@ -147,14 +156,16 @@ async def api_video_list(
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_video_list(cursor, page_size)
-            return _ok(data=result)
+            return ok(data=result)
         finally:
             await client.close()
     except Exception as e:
         raise UpstreamError(f"快手作品列表失败: {e}")
 
 
-@internal_router.get("/video-stats")
+@internal_router.get("/video-stats",
+    summary="快手作品详细数据",
+)
 async def api_video_stats(
     account_id: str = Query(..., description="账号ID"),
     video_url: str = Query("", description="作品URL"),
@@ -171,7 +182,7 @@ async def api_video_stats(
         client = KuaishouInternalClient(cookie)
         try:
             result = await client.get_video_stats(video_url, photo_id)
-            return _ok(data=result)
+            return ok(data=result)
         finally:
             await client.close()
     except Exception as e:

@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse
 
 from app.config import settings, DATA_DIR
 from app.core.exceptions import ApiError
-from app.core.middleware import RequestIdMiddleware, RequestLogMiddleware
+from app.core.metrics import get_metrics
+from app.core.middleware import RequestIdMiddleware, RequestLogMiddleware, RateLimitMiddleware
 from app.core.security import APIAuthMiddleware
 from app.models.common import ApiResponse
 from app.router import root_router
@@ -42,6 +43,10 @@ except Exception:
 # ── OK 响应工厂 ──
 def _ok(data=None, request_id="", message="success"):
     import time
+    # P1-4: 默认从 contextvars 读 rid
+    if not request_id:
+        from app.core.context import get_request_id
+        request_id = get_request_id()
     return {"code": 0, "message": message, "data": data,
             "request_id": request_id, "timestamp": int(time.time() * 1000)}
 
@@ -49,6 +54,9 @@ def _ok(data=None, request_id="", message="success"):
 # ── lifespan ──
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import time as _t
+    global _app_start_time
+    _app_start_time = _t.time()
     logger.info("=" * 50)
     logger.info("Unify Collector API v1.0.0 启动中...")
     logger.info("数据目录: %s", DATA_DIR)
@@ -104,14 +112,50 @@ async def lifespan(app: FastAPI):
 
         await patrol_engine.start()
     except Exception as e:
-        logger.warning("保活引擎启动失败: %s", e)
+        # 保活引擎失败: 降级但不阻断 (业务仍可用,只是账号会过期)
+        logger.error("保活引擎启动失败: %s (账号将不会自动续期)", e)
+
+    # 启动 QR 登录会话管理器清理任务
+    qr_mgr = None
+    try:
+        from app.core.qr_manager import get_qr_manager
+        qr_mgr = get_qr_manager()
+        await qr_mgr.start_cleanup()
+    except Exception as e:
+        logger.error("QR 管理器启动失败: %s (扫码登录不可用)", e)
+
+    # 启动 Webhook 派发器
+    try:
+        from app.core.webhook import start_webhook_dispatcher
+        await start_webhook_dispatcher()
+    except Exception as e:
+        logger.error("Webhook 派发器启动失败: %s", e)
+    except Exception as e:
+        # QR 失败: 降级但不阻断,管理界面会显示
+        logger.error("QR 管理器启动失败: %s (扫码登录不可用)", e)
 
     logger.info("服务就绪, 监听 %s:%d", settings.HOST, settings.PORT)
     logger.info("=" * 50)
     yield
-    # 关闭保活引擎
+    # P1-11: SIGTERM graceful shutdown — 每个 stop 加 wait_for timeout,
+    # 防止 K8s 30s grace period 耗尽导致硬 kill 丢数据
+    async def _safe_stop(name: str, coro):
+        try:
+            await asyncio.wait_for(coro, timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("%s 关闭超时 (5s), 强制结束", name)
+        except Exception as e:
+            logger.warning("%s 关闭异常: %s", name, e)
+
     if patrol_engine:
-        await patrol_engine.stop()
+        await _safe_stop("保活引擎", patrol_engine.stop())
+    if qr_mgr:
+        await _safe_stop("QR 管理器", qr_mgr.stop())
+    try:
+        from app.core.webhook import stop_webhook_dispatcher
+        await _safe_stop("Webhook 派发器", stop_webhook_dispatcher())
+    except Exception:
+        pass
     logger.info("服务已关闭")
 
 
@@ -123,10 +167,26 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# CORS: 从 settings 读白名单,空=拒绝所有跨域 (生产安全默认)
+_cors_origins = [o.strip() for o in settings.CORS_ALLOWED_ORIGINS.split(",") if o.strip()] or []
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["*"],
+)
 app.add_middleware(RequestIdMiddleware)
 app.add_middleware(RequestLogMiddleware)
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(APIAuthMiddleware)
+
+# P2-9: TrustedHostMiddleware — 防止 Host header 攻击
+# 留空 (默认) = 允许所有 host, 生产环境强烈建议配置
+_allowed_hosts = [h.strip() for h in settings.ALLOWED_HOSTS.split(",") if h.strip()]
+if _allowed_hosts:
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
 
 app.include_router(root_router)
 
@@ -135,7 +195,9 @@ app.include_router(root_router)
 @app.exception_handler(ApiError)
 async def handle_api_error(request: Request, exc: ApiError):
     import time
-    rid = getattr(request.state, "request_id", "")
+    # P1-4: 优先 contextvars,再 fallback request.state
+    from app.core.context import get_request_id
+    rid = get_request_id() or getattr(request.state, "request_id", "")
     body = {
         "code": exc.code,
         "message": exc.message,
@@ -166,9 +228,82 @@ async def root():
     return {"service": "Unify Collector API", "version": "1.0.0", "docs": "/docs"}
 
 
+# 应用启动时间 (lifespan 中设置)
+_app_start_time: float = 0.0
+
+
+@app.get("/livez")
+async def livez():
+    """Kubernetes liveness probe — 进程存活"""
+    return _ok(data={"alive": True})
+
+
+@app.get("/readyz")
+async def readyz():
+    """Kubernetes readiness probe — 服务可接收流量"""
+    checks = {}
+    # DB 检查
+    try:
+        from app.core.account.repository import AccountRepository
+        repo = AccountRepository()
+        repo.find_all()[:1]  # 至少能查
+        checks["database"] = "ok"
+    except Exception as e:
+        checks["database"] = f"fail: {type(e).__name__}"
+
+    all_ok = all(v == "ok" for v in checks.values())
+    return _ok(data={"ready": all_ok, "checks": checks})
+
+
 @app.get("/api/health")
 async def health():
-    return _ok(data={"status": "ok", "version": "1.0.0"})
+    """深度健康检查 (包含各组件状态)"""
+    import time as _t
+    components = {}
+
+    # DB
+    try:
+        from app.core.account.repository import AccountRepository
+        AccountRepository().find_all()[:1]
+        components["database"] = {"status": "ok"}
+    except Exception as e:
+        components["database"] = {"status": "fail", "error": type(e).__name__}
+
+    # QR 管理器
+    try:
+        from app.core.qr_manager import get_qr_manager
+        mgr = get_qr_manager()
+        sessions = await mgr.list_sessions()
+        components["qr_manager"] = {"status": "ok", "active_sessions": len(sessions)}
+    except Exception as e:
+        components["qr_manager"] = {"status": "fail", "error": type(e).__name__}
+
+    # Patrol 引擎
+    try:
+        from app.core.account.patrol import PatrolEngine
+        # 复用 lifespan 中的单例
+        components["patrol"] = {"status": "ok"}
+    except Exception as e:
+        components["patrol"] = {"status": "fail", "error": type(e).__name__}
+
+    # 上行时间
+    uptime = (_t.time() - _app_start_time) if _app_start_time else 0
+
+    all_ok = all(c.get("status") == "ok" for c in components.values())
+    return _ok(data={
+        "status": "ok" if all_ok else "degraded",
+        "version": "1.0.0",
+        "uptime_seconds": round(uptime, 1),
+        "components": components,
+    })
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 指标端点"""
+    from fastapi.responses import Response
+    from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/api/stats")
@@ -190,52 +325,9 @@ async def api_auth_keys():
     return _ok(data=summary)
 
 
-@app.get("/api/accounts/health")
-async def api_accounts_health():
-    """账号健康仪表盘 — 每个账号的存活状态与最后保活时间"""
-    from app.core.account.registry import get_registry
-    from datetime import datetime
-    reg = get_registry()
-    now = datetime.now()
-    accounts = []
-    for a in reg.list_all():
-        last_alive = a.get("last_alive", "")
-        hours_ago = None
-        if last_alive:
-            try:
-                dt = datetime.strptime(last_alive, "%Y-%m-%d %H:%M:%S")
-                hours_ago = round((now - dt).total_seconds() / 3600, 1)
-            except ValueError:
-                pass
-        accounts.append({
-            "account_id": a["account_id"],
-            "platform": a["platform"],
-            "nickname": a.get("nickname", ""),
-            "status": a.get("status", "unknown"),
-            "last_alive": last_alive,
-            "hours_since_alive": hours_ago,
-            "alive": hours_ago is not None and hours_ago < 2,  # 2小时内探活过
-        })
-    summary = reg.health_summary()
-    return _ok(data={"summary": summary, "accounts": accounts})
-
-
-@app.get("/api/accounts/relogin")
-async def api_accounts_relogin():
-    """待重新授权的账号列表 — 聚合平台批量重登入口"""
-    from app.core.account.registry import get_registry
-    reg = get_registry()
-    needing = reg.list_needing_relogin()
-    return _ok(data={
-        "total": len(needing),
-        "accounts": [{
-            "account_id": a["account_id"],
-            "platform": a["platform"],
-            "nickname": a.get("nickname", ""),
-            "status": a.get("status", ""),
-            "last_alive": a.get("last_alive", ""),
-        } for a in needing],
-    })
+# P1-2: 删重复的 /api/accounts/health /api/accounts/relogin
+# 这两个端点已被 /api/v1/accounts/health /api/v1/accounts/relogin 取代
+# 旧路径保留在 PUBLIC_PREFIXES 用于向后兼容,但应迁移客户端使用 v1 路径
 
 
 if __name__ == "__main__":

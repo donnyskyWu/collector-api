@@ -6,3 +6,21 @@ requests>=2.32.0
 curl_cffi>=0.11.0
 httpx>=0.28.0
 playwright>=1.49.0
+
+# 凭据加密 (Fernet, AES-128-CBC + HMAC-SHA256)
+cryptography>=42.0.0
+
+# Prometheus 指标 (/metrics 端点)
+prometheus_client>=0.21.0
+
+# 反检测 (本地扫码 helper 必需)
+playwright-stealth>=2.0.0
+
+# 二维码生成 (统一扫码登录 api 模式, 如 B站; 含 Pillow 用于 PNG 输出)
+qrcode[pil]>=8.0
+
+# 视频号 SDK 运行时依赖 (libs/wx_video_sdk)
+pycryptodome>=3.20.0
+tinydb>=4.8.0
+toml>=0.10.2
+questionary>=2.0.0

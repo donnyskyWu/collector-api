@@ -286,13 +286,43 @@ class WXVideoClient:
         }
         self.request(WxVApiFields.Helper.helper_merlin_mmdata, ext_data=data)
 
-    def get_video_list(self, unread: bool = False, pageSize: int = 10) -> List[Dict[str, Any]]:
-        data = {
-            "pageSize": pageSize, "currentPage": 1, "onlyUnread": unread,
-            "userpageType": 3, "needAllCommentCount": True, "forMcn": False,
-        }
+    def get_video_list(self, unread: bool = False, pageSize: int = 10, lastBuff: str = "") -> List[Dict[str, Any]]:
+        # NOTE: 后台对该接口的参数很敏感, 仅 pageSize/currentPage/lastBuff 三个参数能返回数据;
+        # 一旦附带 onlyUnread/userpageType/needAllCommentCount/forMcn 等, 即使带 lastBuff 也返回空 list。
+        # 旧实现传 userpageType=3 且漏掉 lastBuff, 导致始终返回 0 条。
+        data = {"pageSize": pageSize, "currentPage": 1, "lastBuff": lastBuff}
         res, _ = self.request(WxVApiFields.Post.post_list, ext_data=data)
         return res.get("list", [])
+
+    def get_video_page(self, pageSize: int = 10, lastBuff: str = "") -> Dict[str, Any]:
+        """返回完整分页结构 (list / totalCount / lastBuff / continueFlag)。"""
+        data = {"pageSize": pageSize, "currentPage": 1, "lastBuff": lastBuff}
+        res, _ = self.request(WxVApiFields.Post.post_list, ext_data=data)
+        return res if isinstance(res, dict) else {}
+
+    def get_finder_info(self) -> Dict[str, Any]:
+        """获取当前登录视频号的资料 (昵称/头像/粉丝数/作品数等)。"""
+        data, _ = self.request(WxVApiFields.Auth.auth_data)
+        return data.get("finderUser", {}) if isinstance(data, dict) else {}
+
+    def get_fans_total(self) -> int:
+        """获取粉丝总数 (粉丝分析页 /statistic/get-finder-total-statics)。"""
+        data, _ = self.request_with_base(self.STAT_BASE, WxVApiFields.LiveStatistic.get_finder_total_statics)
+        try:
+            return int((data or {}).get("fansNum", 0))
+        except (ValueError, TypeError):
+            return 0
+
+    def get_fans_portrait(self) -> Dict[str, Any]:
+        """获取粉丝画像 (年龄/性别/地域分布)。返回已解析的 respJson。"""
+        data, _ = self.request_with_base(self.STAT_BASE, WxVApiFields.LiveStatistic.fans_portrait)
+        raw = data.get("respJson") if isinstance(data, dict) else None
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                return {}
+        return data if isinstance(data, dict) else {}
 
     def get_comment_list(self, export_id: str) -> List[Dict[str, Any]]:
         data = {"lastBuff": "", "exportId": export_id, "commentSelection": False, "forMcn": False}

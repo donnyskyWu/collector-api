@@ -134,7 +134,7 @@ class BrowserManager:
     async def navigate_login(self) -> Page:
         """打开小红书登录页，返回页面供用户扫码。"""
         page = await self.launch(headless=False)
-        await page.goto(f"{XHS_BASE_URL}/login", wait_until="networkidle")
+        await page.goto(f"{XHS_BASE_URL}/login", wait_until="domcontentloaded", timeout=60000)
         return page
 
     async def wait_for_login(self, timeout: int = 120) -> bool:

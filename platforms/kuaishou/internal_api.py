@@ -11,13 +11,20 @@
 
 import asyncio
 import json
+import logging
 import os
+from app.models.common import ok
 from datetime import datetime, timezone
 from uuid import uuid4
 
+logger = logging.getLogger("collector.kuaishou")
+
 # ── Cookie 持久化 ───────────────────────────────────
 
-COOKIE_FILE = os.path.join(os.path.dirname(__file__), "kuaishou_cookies.json")
+COOKIE_FILE = os.environ.get(
+    "KUAI_SHOU_COOKIE_FILE",
+    os.path.join(os.path.dirname(__file__), "..", "..", "data", "kuaishou_cookies.json"),
+)
 
 
 def _load_cookies_from_file() -> list:
@@ -68,7 +75,7 @@ def _check_cookie_expiry(cookies: list):
         if name == "kuaishou.web.cp.api_st" and exp and exp > 0:
             remaining_days = (exp - now) / 86400
             if remaining_days < 0:
-                print("⚠️ 保存的 Cookie 已过期，使用扫码登录可续期")
+                logger.warning("保存的 Cookie 已过期，使用扫码登录可续期")
             return  # api_st 有效或已过期，不再检查
     # session cookie（expires<=0）说明已通过扫码登录获得新鲜会话
     # 无需提醒
@@ -77,14 +84,6 @@ def _check_cookie_expiry(cookies: list):
 # ── 统一响应壳 ────────────────────────────────────────────
 
 
-def _ok(data: dict) -> dict:
-    return {
-        "code": 0,
-        "message": "success",
-        "data": data,
-        "request_id": f"req_{uuid4().hex[:12]}",
-        "timestamp": int(datetime.now().timestamp() * 1000),
-    }
 
 
 def _err(code: int, msg: str) -> dict:
@@ -111,37 +110,58 @@ _PLAYWRIGHT = None
 
 
 async def _get_or_create_browser(headless: bool = True):
-    """获取或创建全局单例浏览器"""
+    """获取或创建全局单例浏览器
+
+    P0-4: 全局变量赋值移到 try 全部成功之后,
+    避免 chromium.launch 失败时 _PLAYWRIGHT 已设但 _GLOBAL_BROWSER=None 导致下次再启动新进程
+    """
     global _GLOBAL_BROWSER, _GLOBAL_CONTEXT, _PLAYWRIGHT
     if _GLOBAL_BROWSER is not None:
         return _GLOBAL_BROWSER, _GLOBAL_CONTEXT
-    
+
     from playwright.async_api import async_playwright
-    p = await async_playwright().start()
-    _PLAYWRIGHT = p
-    b = await p.chromium.launch(headless=headless)
-    _GLOBAL_BROWSER = b
-    ctx = await b.new_context()
-    _GLOBAL_CONTEXT = ctx
-    
-    # 设置 Cookie
-    cookies = _load_cookies_from_file()
-    for c in cookies:
-        try:
-            await ctx.add_cookies([c])
-        except:
-            pass
-    
-    # 加载页面激活会话
-    page = await ctx.new_page()
+    p = None
+    b = None
+    ctx = None
     try:
-        await page.goto("https://cp.kuaishou.com/profile", wait_until="networkidle", timeout=30000)
-    except:
-        pass
-    await page.close()
-    
-    print("🌐 单例浏览器已就绪")
-    return _GLOBAL_BROWSER, _GLOBAL_CONTEXT
+        p = await async_playwright().start()
+        b = await p.chromium.launch(headless=headless)
+        ctx = await b.new_context()
+
+        # 一次性设置所有 Cookie (避免 N 次 RTT)
+        cookies = _load_cookies_from_file()
+        if cookies:
+            try:
+                await ctx.add_cookies(cookies)
+            except Exception as e:
+                logger.warning("部分 cookie 注入失败: %s", e)
+
+        # 加载页面激活会话
+        page = await ctx.new_page()
+        try:
+            await page.goto("https://cp.kuaishou.com/profile", wait_until="networkidle", timeout=30000)
+        except Exception:
+            pass
+        await page.close()
+
+        # P0-4: 全部成功后原子性赋值全局变量
+        _PLAYWRIGHT = p
+        _GLOBAL_BROWSER = b
+        _GLOBAL_CONTEXT = ctx
+        logger.info("快手单例浏览器已就绪")
+        return _GLOBAL_BROWSER, _GLOBAL_CONTEXT
+    except Exception as e:
+        # P0-4: 失败时清理已创建的资源,不留半成品
+        if ctx:
+            try: await ctx.close()
+            except: pass
+        if b:
+            try: await b.close()
+            except: pass
+        if p:
+            try: await p.stop()
+            except: pass
+        raise
 
 
 def _parse_cookies(cookie_str: str) -> list:
@@ -206,6 +226,14 @@ class KuaishouInternalClient:
         browser, ctx = await _get_or_create_browser(headless=self.headless)
         self._browser = browser
         self._context = ctx
+
+        # 注入本账号 Cookie（单例浏览器默认不含账号登录态，须按账号注入）
+        if self.cookie_str:
+            try:
+                await self._context.add_cookies(_parse_cookies(self.cookie_str))
+            except Exception as e:
+                logger.warning("注入快手账号 cookie 失败: %s", e)
+
         self._page = await self._context.new_page()
 
         # 监听所有 API 响应
@@ -250,8 +278,10 @@ class KuaishouInternalClient:
             cookies = await self._context.cookies()
             ks = [c for c in cookies if 'kuaishou' in c.get('domain', '')]
             if ks:
-                with open(os.path.join(os.path.dirname(__file__), "kuaishou_cookies.json"), "w") as f:
-                    json.dump({"saved_at": datetime.now().isoformat(), "cookies": ks}, f, ensure_ascii=False, indent=2)
+                os.makedirs(os.path.dirname(COOKIE_FILE), exist_ok=True)
+                with open(COOKIE_FILE, "w") as f:
+                    # P1-9: 统一 UTC
+                    json.dump({"saved_at": datetime.now(timezone.utc).isoformat(), "cookies": ks}, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
@@ -290,7 +320,7 @@ class KuaishouInternalClient:
         user_name = data.get("userName", user_data.get("userName", ""))
         user_id = data.get("userId", user_data.get("userId", 0))
 
-        return _ok({
+        return ok(data={
             "total_followers": fans_cnt,
             "new_followers_today": 0,        # 快手 API 不提供当日新增
             "unfollowed_today": 0,            # 快手 API 不提供当日掉粉
@@ -318,7 +348,7 @@ class KuaishouInternalClient:
 
         fans_data = fans.get("data") if fans and fans.get("result") == 1 else {}
 
-        return _ok({
+        return ok(data={
             "total": 0,
             "cursor": "",
             "followers": [],
@@ -365,7 +395,7 @@ class KuaishouInternalClient:
                 "publish_status": item.get("publishStatus"),
             })
 
-        return _ok({
+        return ok(data={
             "total": total,
             "cursor": cursor or "",
             "videos": videos,
@@ -400,7 +430,7 @@ class KuaishouInternalClient:
             target = items[0]
 
         if not target:
-            return _ok({
+            return ok(data={
                 "video_id": photo_id or "",
                 "title": "",
                 "play_count": 0,
@@ -411,7 +441,7 @@ class KuaishouInternalClient:
                 "stat_date": datetime.now().strftime("%Y-%m-%d"),
             })
 
-        return _ok({
+        return ok(data={
             "video_id": target.get("workId", ""),
             "title": target.get("title", ""),
             "play_count": self._num(target.get("playCount", 0)),

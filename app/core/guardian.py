@@ -147,5 +147,8 @@ class Guardian:
     def record_failure(self, account_id: str) -> bool:
         return self._circuit_breaker.record_failure(account_id)
 
+    def is_broken(self, account_id: str) -> bool:
+        return self._circuit_breaker.is_broken(account_id)
+
     def reset(self, account_id: str):
         self._circuit_breaker.reset(account_id)

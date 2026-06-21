@@ -109,6 +109,38 @@ async def refresh_account(account_id: str, cookie: str = Body(None)):
     return ApiResponse(data=_account_to_info(updated))
 
 
+@router.get("/{account_id}/profile", response_model=ApiResponse)
+async def get_account_profile(account_id: str):
+    """获取视频号账号资料（昵称/头像/粉丝总数/作品数等，来自后台 auth_data）。"""
+    registry = get_registry()
+    info = registry.get(account_id)
+    if not info:
+        raise NotFoundError("账号不存在")
+    try:
+        client = client_pool.get(account_id)
+        fu = client.get_account_profile()
+    except ClientError as e:
+        raise UpstreamError(str(e))
+    except Exception as e:
+        raise UpstreamError(str(e))
+
+    fans = fu.get("fansCount")
+    return ApiResponse(data={
+        "account_id": account_id,
+        "finder_username": fu.get("finderUsername", ""),
+        "nickname": fu.get("nickname", ""),
+        "admin_nickname": fu.get("adminNickname", ""),
+        "head_img_url": fu.get("headImgUrl", ""),
+        "cover_img_url": fu.get("coverImgUrl", ""),
+        "uniq_id": fu.get("uniqId", ""),
+        "acct_type": fu.get("acctType"),
+        "auth_icon_type": fu.get("authIconType"),
+        "is_master_finder": fu.get("isMasterFinder"),
+        "fans_count": fans,
+        "feeds_count": fu.get("feedsCount"),
+    })
+
+
 @router.get("/{account_id}/stats", response_model=ApiResponse[AccountStats])
 async def get_account_stats(account_id: str):
     """获取账号统计数据（遍历所有视频汇总）"""

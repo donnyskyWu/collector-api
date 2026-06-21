@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import re
+import sys
 import time
+from collections import OrderedDict
 from datetime import datetime
 from html import escape, unescape
 from html.parser import HTMLParser
@@ -473,7 +476,23 @@ def sanitize_path_name(value: str, fallback: str = "未命名公众号") -> str:
 
 
 def get_documents_dir() -> Path:
-    return Path.home() / "Documents"
+    # 跨平台: 优先用环境变量,否则用 ~/Documents
+    # Linux 服务器可能没有 ~/Documents,fallback 到 DATA_DIR
+    env_path = os.environ.get("OUTPUT_ROOT", "")
+    if env_path:
+        return Path(env_path)
+    home = Path.home()
+    documents = home / "Documents"
+    if documents.exists():
+        return documents
+    # Linux fallback: 用 DATA_DIR
+    from app.config import settings
+    data_dir = Path(settings.DATA_DIR)
+    if not data_dir.is_absolute():
+        data_dir = data_dir.resolve()
+    fallback = data_dir / "downloads"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def get_default_output_root() -> Path:
@@ -783,9 +802,11 @@ def parse_wechat_article_html(html: str, url: str) -> dict[str, Any]:
 
     # 尝试用 Scrapling WeChatArticleExtractor 补充字段
     try:
+        # 从环境变量读 Scrapling 路径 (生产部署应 pip install scrapling)
+        import os as _os
         import sys as _sys
-        _extractor_path = "/Users/chiron/项目测试/公司开发/微信测试 /Scrapling-main"
-        if _extractor_path not in _sys.path:
+        _extractor_path = _os.environ.get("SCRAPLING_PATH", "")
+        if _extractor_path and _extractor_path not in _sys.path:
             _sys.path.insert(0, _extractor_path)
         from scrapling.extractors.wechat import WeChatArticleExtractor as _Extractor
         _enhanced = _Extractor.from_html(html, url=url)
@@ -948,11 +969,38 @@ def parse_cookie_string(cookie: str) -> list[dict[str, Any]]:
 
 def build_playwright_launch_kwargs(headless: bool) -> dict[str, Any]:
     launch_kwargs: dict[str, Any] = {"headless": headless}
-    chrome_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    if Path(chrome_binary).exists():
-        launch_kwargs["executable_path"] = chrome_binary
-    else:
-        launch_kwargs["channel"] = "chrome"
+    # 跨平台 Chromium 路径优先级
+    # 1. 环境变量 CHROME_EXECUTABLE_PATH (运维设置)
+    # 2. Mac 默认路径
+    # 3. Linux 常见路径 (apt 装的 chromium / chrome)
+    # 4. channel="chrome" (fallback)
+    candidates = []
+    env_chrome = os.environ.get("CHROME_EXECUTABLE_PATH", "")
+    if env_chrome:
+        candidates.append(env_chrome)
+    if sys.platform == "darwin":
+        candidates.append("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    elif sys.platform.startswith("linux"):
+        candidates.extend([
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/google-chrome",
+            "/opt/google/chrome/chrome",
+        ])
+    elif sys.platform == "win32":
+        candidates.extend([
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ])
+
+    for path in candidates:
+        if path and Path(path).exists():
+            launch_kwargs["executable_path"] = path
+            return launch_kwargs
+
+    # fallback: Playwright 内置 channel
+    launch_kwargs["channel"] = "chrome"
     return launch_kwargs
 
 
@@ -1586,8 +1634,9 @@ FETCH_USER_AGENTS = [
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36",
 ]
 
-# requests Session 池（按 cookie 签名共享连接）
-_fetch_sessions: dict[str, "requests.Session"] = {}
+# P2-11: requests Session 池（按 cookie 签名共享连接）, LRU 限最大 100 条, 防止内存泄漏
+_fetch_sessions: "OrderedDict[str, requests.Session]" = OrderedDict()
+_FETCH_SESSION_MAX = 100
 _fetch_ua_index = 0
 
 
@@ -1617,9 +1666,16 @@ def _get_fetch_session(cookie: str) -> tuple["requests.Session", str]:
         if cookie:
             s.headers["Cookie"] = cookie
         _fetch_sessions[session_key] = s
+        # P2-11: LRU 淘汰 — 超过 maxsize 关闭最旧的 session
+        if len(_fetch_sessions) > _FETCH_SESSION_MAX:
+            old_key, old_session = _fetch_sessions.popitem(last=False)
+            try: old_session.close()
+            except Exception: pass
     else:
         s = _fetch_sessions[session_key]
         s.headers.update({"User-Agent": ua, "Cookie": cookie} if cookie else {"User-Agent": ua})
+        # 移到末尾 (LRU 标记)
+        _fetch_sessions.move_to_end(session_key)
     return s, ua
 
 
@@ -1785,10 +1841,7 @@ def collect_single_article(
 ) -> dict[str, Any]:
     """采集单篇文章
 
-    Args:
-        url: 文章 URL
-        session: session 字典（含 cookie 和 token）
-        force_browser: 强制使用浏览器渲染（跳过 HTTP 直接降级到 Playwright）
+    策略：优先 curl_cffi（快），新版 Vue 页面无 #js_content 时自动降级到 Playwright
     """
     try:
         cookie = safe_text((session or {}).get("cookie"))
@@ -1796,8 +1849,14 @@ def collect_single_article(
         if force_browser:
             html = fetch_article_html_via_browser(url, cookie=cookie, stealth=True)
         else:
-            # 优先使用 curl_cffi（TLS 指纹模拟），无需启动浏览器
-            html = fetch_article_html_via_curl_cffi(url, cookie=cookie)
+            try:
+                html = fetch_article_html_via_curl_cffi(url, cookie=cookie)
+                # 检测是否为 Vue 渲染的新版页面
+                if "#js_content" not in html and "rich_media_content" not in html:
+                    # 新版页面 — 需要浏览器渲染
+                    html = fetch_article_html_via_browser(url, cookie=cookie, headless=True, stealth=True)
+            except Exception:
+                html = fetch_article_html_via_browser(url, cookie=cookie, headless=True, stealth=True)
 
         article = trim_article_content(parse_wechat_article_html(html, url))
         if article_has_content(article) and not article_has_unwanted_markers(article):

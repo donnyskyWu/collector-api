@@ -6,17 +6,13 @@ import time as time_module
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.exceptions import UpstreamError
+from app.models.common import ok
 
 logger = logging.getLogger("collector.douyin_live")
 internal_router = APIRouter(prefix="/api/v1/internal/douyin-live", tags=["抖音直播"])
 
 
-def _now_ms() -> int:
-    return int(time_module.time() * 1000)
 
-
-def _ok(data=None, message="success"):
-    return {"code": 0, "message": message, "data": data, "request_id": "", "timestamp": _now_ms()}
 
 
 @internal_router.get("/live-list")
@@ -30,7 +26,7 @@ async def live_list(
         from .playwright_service import get_service
         svc = get_service()
         lives_data = await svc.get_live_list()
-        return _ok(data={
+        return ok(data={
             "total": len(lives_data),
             "cursor": "",
             "has_more": False,
@@ -51,6 +47,6 @@ async def live_stats(
         from .playwright_service import get_service
         svc = get_service()
         stats = await svc.get_live_stats()
-        return _ok(data=stats)
+        return ok(data=stats)
     except Exception as e:
         raise UpstreamError(f"获取直播详情失败: {e}")

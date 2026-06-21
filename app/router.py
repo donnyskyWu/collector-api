@@ -11,9 +11,16 @@ from platforms.xiaohongshu import internal_router as xiaohongshu_router
 from platforms._stubs.wechat_service import router as wechat_service_router
 from platforms._stubs.wecom import router as wecom_router
 from platforms._stubs.external_wechat_channels import router as ext_wechat_channels_router
+from app.api.accounts import router as accounts_router
+from app.api.auth import router as auth_router
 
 root_router = APIRouter()
 
+# 统一账号层（跨平台）
+root_router.include_router(accounts_router)
+root_router.include_router(auth_router)
+
+# 平台数据层
 root_router.include_router(douyin_internal)
 root_router.include_router(douyin_external)
 root_router.include_router(bilibili_router)

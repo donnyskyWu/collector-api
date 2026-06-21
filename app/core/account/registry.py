@@ -18,11 +18,13 @@ class AccountRegistry:
     def create(self, platform: str, credential: dict, identity: dict | None = None,
                nickname: str = "") -> str:
         account_id = f"acc_{platform}_{secrets.token_hex(8)}"
+        # 加密 credential (如果配置了 CREDENTIAL_FERNET_KEY)
+        from app.core.crypto import encrypt_credential
         self._repo.insert_or_replace(
             account_id=account_id,
             platform=platform,
             nickname=nickname,
-            credential=json.dumps(credential, ensure_ascii=False),
+            credential=encrypt_credential(credential),
             identity=json.dumps(identity or {}, ensure_ascii=False),
             status="active",
         )
@@ -30,7 +32,16 @@ class AccountRegistry:
         return account_id
 
     def get(self, account_id: str) -> dict | None:
-        return self._repo.find(account_id)
+        rec = self._repo.find(account_id)
+        if rec:
+            # 解密 credential (如果加密)
+            from app.core.crypto import decrypt_credential, is_encryption_enabled
+            if is_encryption_enabled() and rec.get("credential"):
+                try:
+                    rec["credential"] = decrypt_credential(rec["credential"])
+                except Exception:
+                    pass
+        return rec
 
     def list_all(self) -> list[dict]:
         return self._repo.find_all()
@@ -63,8 +74,9 @@ class AccountRegistry:
         self._repo.update_status(account_id, "active")
 
     def update_credential(self, account_id: str, credential: dict):
+        from app.core.crypto import encrypt_credential
         self._repo.update_credential(
-            account_id, json.dumps(credential, ensure_ascii=False)
+            account_id, encrypt_credential(credential)
         )
 
     def update_identity(self, account_id: str, identity: dict):
@@ -85,9 +97,11 @@ class AccountRegistry:
         rec = self._repo.find(account_id)
         if not rec:
             return None
+        # P0-3: 必须走解密,不能直接 json.loads (Fernet 启用后存的是 token 不是 JSON)
+        from app.core.crypto import decrypt_credential
         try:
-            return json.loads(rec["credential"])
-        except (json.JSONDecodeError, TypeError):
+            return decrypt_credential(rec["credential"])
+        except Exception:
             return {}
 
 

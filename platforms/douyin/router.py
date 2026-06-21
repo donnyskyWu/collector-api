@@ -8,7 +8,7 @@ import json
 
 from fastapi import APIRouter, Query, Body
 
-from app.models.common import ApiResponse, CursorPage, OffsetPage
+from app.models.common import ApiResponse, CursorPage, OffsetPage, ok
 from app.core.exceptions import ParamError, RestrictedError, UpstreamError, AuthError, NotFoundError
 from app.core.account.registry import get_registry
 from .client import request as douyin_request, _guardian
@@ -36,13 +36,7 @@ external_router = APIRouter(prefix="/api/v1/external/douyin", tags=["抖音-外�
 # 辅助函数
 # ═══════════════════════════════════════════════════════
 
-def _now_ms() -> int:
-    return int(time_module.time() * 1000)
 
-
-def _ok(data=None, request_id="", message="success"):
-    return {"code": 0, "message": message, "data": data,
-            "request_id": request_id, "timestamp": _now_ms()}
 
 
 def _resolve_account(account_id: str) -> dict:
@@ -63,7 +57,12 @@ def _get_sec_uid(account_id: str, info: dict) -> str:
     if sec_uid:
         return sec_uid
     # 尝试从首页提取
-    cred = json.loads(info.get("credential", "{}"))
+    # P2-10: credential 走 decrypt (跟 get_credential 一致)
+    from app.core.crypto import decrypt_credential
+    try:
+        cred = decrypt_credential(info.get("credential", "{}"))
+    except Exception:
+        cred = {}
     cookie = cred.get("cookie", "")
     if not cookie:
         return ""
@@ -79,7 +78,8 @@ def _get_sec_uid(account_id: str, info: dict) -> str:
     }
     try:
         resp = rq.get(DOUYIN_DOMAIN, headers=headers, timeout=10)
-        match = re.search(r'secUid\\":\\"([-\w]+)\\"', resp.text)
+        # P2-10: 修复正则转义错误 (原来 \\\" 不会匹配 JSON 中的 ")
+        match = re.search(r'secUid":"([-\w]+)"', resp.text)
         if match:
             sec_uid = match.group(1)
             identity["sec_uid"] = sec_uid
@@ -107,7 +107,7 @@ def _parse_user_list(data: dict, key: str = "followers") -> tuple[list[dict], bo
 async def health():
     """健康检查"""
     accounts = get_registry().list_by_platform("douyin")
-    return _ok(data={
+    return ok(data={
         "status": "ok", "version": "1.0.0",
         "accounts": len(accounts),
     })
@@ -147,7 +147,7 @@ async def login_with_cookie(req: CookieLoginRequest):
         logger.warning("账号 %s 首次登录获取资料失败", account_id)
         nickname = req.nickname or account_id[:12]
 
-    return _ok(data={
+    return ok(data={
         "account_id": account_id,
         "nickname": nickname,
         "status": "active",
@@ -158,7 +158,7 @@ async def login_with_cookie(req: CookieLoginRequest):
 async def list_sessions():
     """列出所有已登录账号"""
     accounts = get_registry().list_by_platform("douyin")
-    return _ok(data=[{
+    return ok(data=[{
         "account_id": a["account_id"],
         "nickname": a.get("nickname", ""),
         "status": a.get("status", "active"),
@@ -174,7 +174,7 @@ async def list_sessions():
 async def accounts_list():
     """列表所有已登录账号"""
     accounts = get_registry().list_by_platform("douyin")
-    return _ok(data=[{
+    return ok(data=[{
         "account_id": a["account_id"],
         "nickname": a.get("nickname", ""),
         "status": a.get("status", "active"),
@@ -185,7 +185,7 @@ async def accounts_list():
 async def account_detail(account_id: str):
     """获取单个账号详情"""
     info = _resolve_account(account_id)
-    return _ok(data={
+    return ok(data={
         "account_id": account_id,
         "nickname": info.get("nickname", ""),
         "status": info.get("status", "active"),
@@ -201,14 +201,14 @@ async def account_refresh(account_id: str, req: RefreshCookieRequest):
     registry.update_credential(account_id, {"cookie": req.cookie.strip()})
     registry.mark_active(account_id)
     _guardian.reset(account_id)
-    return _ok(data={"message": "Cookie 已更新"})
+    return ok(data={"message": "Cookie 已更新"})
 
 
 @internal_router.post("/accounts/{account_id}/reset-circuit-break")
 async def reset_circuit_break(account_id: str):
     """手动重置熔断状态"""
     _guardian.reset(account_id)
-    return _ok(data={"message": "熔断已重置"})
+    return ok(data={"message": "熔断已重置"})
 
 
 @internal_router.delete("/accounts/{account_id}")
@@ -218,7 +218,7 @@ async def account_delete(account_id: str):
     if not registry.delete(account_id):
         raise NotFoundError("账号不存在")
     _guardian.reset(account_id)
-    return _ok(data={"message": "已删除"})
+    return ok(data={"message": "已删除"})
 
 
 # ═══════════════════════════════════════════════════════
@@ -231,7 +231,7 @@ async def user_profile(account_id: str):
     info = _resolve_account(account_id)
     sec_uid = _get_sec_uid(account_id, info)
     if not sec_uid:
-        return _ok(data={
+        return ok(data={
             "nickname": info.get("nickname", ""),
             "sec_uid": "",
             "follower_count": 0,
@@ -249,7 +249,7 @@ async def user_profile(account_id: str):
         registry.update_identity(account_id, identity)
     if nickname and nickname != info.get("nickname", ""):
         registry.update_nickname(account_id, nickname)
-    return _ok(data={
+    return ok(data={
         "nickname": nickname,
         "sec_uid": sec_uid,
         "avatar": (user.get("avatar_larger", {}) or {}).get("url_list", [""])[0],
@@ -302,7 +302,7 @@ async def video_list(
             duration=video.get("duration", 0),
             item_id=str(aweme.get("aweme_id", "")),
         ))
-    return _ok(data={
+    return ok(data={
         "total": len(items),
         "cursor": str(new_cursor) if isinstance(new_cursor, int) else "",
         "has_more": has_more,
@@ -347,7 +347,7 @@ async def video_stats(
     if not match:
         raise NotFoundError("未找到该视频")
     stat = match.get("statistics", {})
-    return _ok(data={
+    return ok(data={
         "video_id": str(match.get("aweme_id", "")),
         "title": match.get("desc", ""),
         "play_count": stat.get("play_count", 0),
@@ -377,7 +377,7 @@ async def follower_stats(
     except RuntimeError as e:
         raise UpstreamError(str(e))
     user = data.get("user", {})
-    return _ok(data={
+    return ok(data={
         "total_followers": user.get("follower_count", 0),
         "new_followers_today": None,
         "unfollowed_today": None,
@@ -422,7 +422,7 @@ async def follower_list(
             follow_time=0,
         ) for u in items_list
     ]
-    return _ok(data={
+    return ok(data={
         "total": len(items),
         "cursor": str(new_cursor),
         "has_more": has_more,
@@ -468,7 +468,7 @@ async def user_video_stats(account_id: str, count: int = 50):
         total_shares += stat.get("share_count", 0)
         total_collects += stat.get("collect_count", 0)
     n = len(all_videos)
-    return _ok(data={
+    return ok(data={
         "total_videos": n,
         "total_plays": total_plays,
         "total_likes": total_likes,
@@ -511,7 +511,7 @@ async def user_following(account_id: str, offset: int = 0, count: int = 20):
             signature=u.get("signature", ""),
         ) for u in items_list
     ]
-    return _ok(data={
+    return ok(data={
         "total": len(items),
         "has_more": has_more,
         "items": [i.model_dump() for i in items],
@@ -545,12 +545,19 @@ async def parse_video(
         }
         import requests as rq
         from .endpoints import POST_DETAIL
-        resp = rq.get(f"{POST_DETAIL}?aweme_id={aweme_id}", headers=headers, timeout=15)
+        from .abogus import sign_params
+        ua = headers["User-Agent"]
+        params = {"aweme_id": aweme_id, "aid": "6383", "device_platform": "webapp"}
+        a_bogus = sign_params(params, ua)
+        params["a_bogus"] = a_bogus
+        resp = rq.get(POST_DETAIL, params=params, headers=headers, timeout=15)
         data = resp.json()
-        aweme = data.get("aweme_detail", {})
-        author = aweme.get("author", {})
-        music = aweme.get("music", {})
-        return _ok(data={
+        aweme = data.get("aweme_detail") or {}
+        if not aweme:
+            raise ParamError("未找到该视频，可能视频不存在或已删除")
+        author = aweme.get("author") or {}
+        music = aweme.get("music") or {}
+        return ok(data={
             "video_id": str(aweme.get("aweme_id", "")),
             "item_id": str(aweme.get("aweme_id", "")),
             "title": aweme.get("desc", ""),
@@ -560,8 +567,8 @@ async def parse_video(
             "author_douyin_id": author.get("sec_uid", ""),
             "publish_time": str(aweme.get("create_time", 0)),
             "video_url": video_url,
-            "cover_url": (aweme.get("video", {}) or {}).get("cover", {}).get("url_list", [""])[0],
-            "duration": (aweme.get("video", {}) or {}).get("duration", 0),
+            "cover_url": (aweme.get("video") or {}).get("cover", {}).get("url_list", [""])[0],
+            "duration": (aweme.get("video") or {}).get("duration", 0),
             "music_title": music.get("title", ""),
         })
     except Exception as e:
@@ -595,13 +602,20 @@ async def video_download(
         }
         import requests as rq
         from .endpoints import POST_DETAIL
-        resp = rq.get(f"{POST_DETAIL}?aweme_id={aweme_id}", headers=headers, timeout=15)
+        from .abogus import sign_params
+        ua = headers["User-Agent"]
+        params = {"aweme_id": aweme_id, "aid": "6383", "device_platform": "webapp"}
+        a_bogus = sign_params(params, ua)
+        params["a_bogus"] = a_bogus
+        resp = rq.get(POST_DETAIL, params=params, headers=headers, timeout=15)
         data = resp.json()
-        aweme = data.get("aweme_detail", {})
-        video = aweme.get("video", {})
+        aweme = data.get("aweme_detail") or {}
+        if not aweme:
+            raise ParamError("未找到该视频，可能视频不存在或已删除")
+        video = aweme.get("video") or {}
         play_addr = video.get("play_addr", {})
         download_url = (play_addr.get("url_list") or [""])[-1] if play_addr else ""
-        return _ok(data={
+        return ok(data={
             "video_id": str(aweme.get("aweme_id", "")),
             "item_id": str(aweme.get("aweme_id", "")),
             "download_url": download_url,

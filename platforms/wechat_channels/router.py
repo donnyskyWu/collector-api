@@ -13,6 +13,7 @@ import time as time_module
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.exceptions import ParamError, UpstreamError, RestrictedError, NotFoundError
+from app.models.common import ok
 from app.core.account.registry import get_registry
 
 from .client import client_pool, _video_to_item, _comment_to_item, ClientError
@@ -33,12 +34,7 @@ internal_router.include_router(videos_router)    # /accounts/{id}/videos, /video
 internal_router.include_router(live_router)      # /accounts/{id}/lives/*
 
 
-def _now_ms() -> int:
-    return int(time_module.time() * 1000)
 
-
-def _ok(data=None, message="success"):
-    return {"code": 0, "message": message, "data": data, "request_id": "", "timestamp": _now_ms()}
 
 
 def _get_client(account_id: str):
@@ -53,17 +49,37 @@ def _get_client(account_id: str):
 
 @internal_router.get("/follower-stats")
 async def follower_stats(account_id: str = Query(..., description="账号ID")):
-    """获取视频号粉丝统计 — 从直播总数据中提取"""
+    """获取视频号粉丝统计。
+
+    粉丝总数从账号资料 (auth_data.finderUser.fansCount) 获取，稳定可靠；
+    日增/日减/净增趋势依赖直播统计接口，仅在账号开通直播时可用，否则置空。
+    """
     try:
         client = _get_client(account_id)
-        data = client.get_live_total_data()
-        return _ok(data={
-            "total_followers": data.get("total_fans", 0),
-            "new_followers_today": data.get("new_follow", 0),
-            "unfollowed_today": data.get("unfollow", 0),
-            "net_growth_today": data.get("net_follow", 0),
+        profile = client.get_account_profile()
+        total = profile.get("fansCount")
+
+        new_follow = unfollow = net_follow = None
+        restricted = []
+        try:
+            live = client.get_live_total_data()
+            new_follow = live.get("new_follow", 0)
+            unfollow = live.get("unfollow", 0)
+            net_follow = live.get("net_follow", 0)
+        except ClientError:
+            restricted = ["new_followers_today", "unfollowed_today", "net_growth_today"]
+
+        result = {
+            "total_followers": total,
+            "new_followers_today": new_follow,
+            "unfollowed_today": unfollow,
+            "net_growth_today": net_follow,
             "stat_date": "",
-        })
+        }
+        if restricted:
+            result["_restricted"] = restricted
+            result["_restricted_note"] = "日增减趋势依赖直播统计接口，该账号未开通直播或无数据。"
+        return ok(data=result)
     except ClientError as e:
         raise UpstreamError(str(e))
 
@@ -76,8 +92,56 @@ async def follower_list(
     cursor: str = Query("", description="分页游标"),
     page_size: int = Query(20, description="每页数量"),
 ):
-    """获取视频号粉丝列表 — 视频号助手暂不提供粉丝列表 API"""
-    raise RestrictedError("视频号粉丝列表接口暂不支持，视频号助手不提供粉丝详情 API")
+    """获取视频号粉丝列表 — 视频号助手不提供粉丝明细 API。
+
+    经实测，后台「粉丝分析」页仅提供聚合数据（总数 / 趋势 / 画像），
+    不存在逐个粉丝（openid/昵称）的列表接口。如需画像分布请用 /follower-portrait。
+    """
+    raise RestrictedError(
+        "视频号无粉丝明细列表接口（官方后台仅提供粉丝总数/趋势/画像聚合数据）。"
+        "请改用 /follower-stats（总数+趋势）或 /follower-portrait（年龄/性别/地域画像）。"
+    )
+
+
+_AGE_LABELS = {
+    "fage_01_17": "0-17", "fage_18_24": "18-24", "fage_25_29": "25-29",
+    "fage_30_39": "30-39", "fage_40_49": "40-49", "fage_50_+": "50+",
+    "unknow": "未知", "@_all": "合计",
+}
+_SEX_LABELS = {"1": "男", "2": "女", "unknow": "未知", "@_all": "合计"}
+
+
+def _portrait_section(metric_list: list, name: str, labels: dict | None = None) -> list:
+    for m in metric_list:
+        if m.get("name") == name:
+            out = []
+            for it in m.get("value", []):
+                dim = it.get("dim", "")
+                out.append({
+                    "key": dim,
+                    "label": (labels.get(dim, dim) if labels else dim),
+                    "value": it.get("value", 0),
+                })
+            return out
+    return []
+
+
+@internal_router.get("/follower-portrait",
+                     summary="视频号粉丝画像 (年龄/性别/地域分布)",
+                     description="来自后台「粉丝分析」页 /statistic/fans_portrait，返回聚合画像，非粉丝明细。")
+async def follower_portrait(account_id: str = Query(..., description="账号ID")):
+    try:
+        client = _get_client(account_id)
+        portrait = client.get_fans_portrait()
+        metric_list = portrait.get("metric_info_list", []) if isinstance(portrait, dict) else []
+        return ok(data={
+            "ages": _portrait_section(metric_list, "age_list", _AGE_LABELS),
+            "genders": _portrait_section(metric_list, "sex_list", _SEX_LABELS),
+            "provinces": _portrait_section(metric_list, "province_list"),
+            "_note": "画像为聚合分布，视频号不提供逐个粉丝明细。",
+        })
+    except ClientError as e:
+        raise UpstreamError(str(e))
 
 
 # ─── 视频列表 (文档 2.2.3) ───
@@ -93,7 +157,7 @@ async def video_list(
         client = _get_client(account_id)
         videos = client.get_video_list(page_size=page_size)
         items = [_video_to_item(v) for v in videos]
-        return _ok(data={
+        return ok(data={
             "total": len(items),
             "cursor": "",
             "has_more": len(items) == page_size,
@@ -132,7 +196,7 @@ async def video_stats(
             item["comments"] = [_comment_to_item(c) for c in comments[:20]]
         except Exception:
             item["comments"] = []
-        return _ok(data={
+        return ok(data={
             "video_id": item.get("export_id", ""),
             "title": item.get("title", ""),
             "play_count": item.get("read_count", 0),
@@ -172,7 +236,7 @@ async def live_list(
                 "status": "finished" if live.get("endTime") else "live",
                 "cover_url": live.get("coverUrl", ""),
             })
-        return _ok(data={
+        return ok(data={
             "total": result.get("totalCount", len(items)) if isinstance(result, dict) else len(items),
             "cursor": "",
             "has_more": False,
@@ -195,7 +259,7 @@ async def live_stats(
         client = _get_client(account_id)
         total_data = client.get_live_total_data()
         fans_trend = client.get_live_fans_trend()
-        return _ok(data={
+        return ok(data={
             "live_id": live_id or "",
             "title": "",
             "view_count": total_data.get("total_watch_uv", 0),

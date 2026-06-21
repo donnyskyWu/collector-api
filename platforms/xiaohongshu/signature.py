@@ -26,9 +26,8 @@ from typing import Optional
 
 # Spider_XHS 静态 JS 目录
 _SPIDER_XHS_STATIC = (
-    Path(__file__).resolve().parent.parent.parent.parent
-    / "Spider_XHS-master"
-    / "static"
+    Path(__file__).resolve().parent.parent.parent
+    / "libs" / "Spider_XHS-master" / "static"
 )
 _SIGN_WORKER = _SPIDER_XHS_STATIC / "sign_worker.js"
 
@@ -118,6 +117,7 @@ class NodeJsEngine(SignatureEngine):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            cwd=str(_SPIDER_XHS_STATIC.parent),  # 使得 require('crypto-js') 可解析
         )
 
     async def _find_node(self) -> str | None:
@@ -362,6 +362,7 @@ def _build_headers(engine_result: dict | None, browser_ua: str = "") -> dict | N
         "x-s-common": engine_result["xs_common"],
         "x-b3-traceid": _random_hex(16),
         "x-xray-traceid": engine_result.get("xray_traceid", "") or _random_hex(32),
+        "x-mns": "unload",
     }
     # x-rap-param：部分 POST 端点需要
     rap = engine_result.get("x_rap_param", "")

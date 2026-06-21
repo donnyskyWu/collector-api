@@ -242,25 +242,15 @@ class XHSClient:
         note_type: 0=不限, 1=视频, 2=图文
         time_range: 0=不限, 1=一天内, 2=一周内, 3=半年内
         """
-        filter_tags = {"sort_type": sort}
-        type_map = {0: "不限", 1: "视频笔记", 2: "普通笔记"}
-        time_map = {0: "不限", 1: "一天内", 2: "一周内", 3: "半年内"}
-        filter_tags["filter_note_type"] = type_map.get(note_type, "不限")
-        filter_tags["filter_note_time"] = time_map.get(time_range, "不限")
-
         data = {
             "keyword": keyword,
             "page": page,
             "page_size": 20,
-            "sort": sort,
             "search_id": _generate_search_id(),
+            "sort": sort,
             "note_type": note_type,
             "ext_flags": [],
-            "filters": [
-                {"tags": [filter_tags["sort_type"]], "type": "sort_type"},
-                {"tags": [filter_tags["filter_note_type"]], "type": "filter_note_type"},
-                {"tags": [filter_tags["filter_note_time"]], "type": "filter_note_time"},
-            ],
+            "geo": "",
             "image_formats": ["jpg", "webp", "avif"],
         }
         result = await self._request("/api/sns/web/v1/search/notes", data=data)
@@ -430,6 +420,37 @@ class XHSClient:
             "notes": 0,
         }
 
+    async def get_self_info(self) -> dict | None:
+        """获取当前登录(自己)账号资料：user_id / 昵称 / 粉丝数 / 关注数。"""
+        me = await self._request("/api/sns/web/v2/user/me", method="GET", check_code=False)
+        if not me or not me.get("data"):
+            return None
+        d = me["data"]
+        uid = d.get("user_id", "") or d.get("userId", "")
+        followers = following = interaction = 0
+        info = await self._request("/api/sns/web/v1/user/selfinfo", method="GET", check_code=False)
+        if info and info.get("data"):
+            for i in info["data"].get("interactions", []) or []:
+                ct = _parse_count(i.get("count", 0))
+                t = i.get("type")
+                if t == "fans":
+                    followers = ct
+                elif t == "follows":
+                    following = ct
+                elif t == "interaction":
+                    interaction = ct
+        return {
+            "user_id": uid,
+            "red_id": d.get("red_id", ""),
+            "nickname": d.get("nickname", ""),
+            "avatar": d.get("images", ""),
+            "desc": d.get("desc", ""),
+            "gender": d.get("gender"),
+            "followers": followers,
+            "following": following,
+            "interaction": interaction,
+        }
+
     async def get_user_notes(self, user_id: str, cursor: str = "") -> dict:
         """获取用户发布的笔记列表（含分页信息）。
 
@@ -459,12 +480,20 @@ class XHSClient:
             if not note_id:
                 continue
             cover = item.get("cover", {}) or {}
+            interact = item.get("interact_info", {}) or {}
+            xsec = item.get("xsec_token", "")
+            url = f"{XHS_BASE_URL}/explore/{note_id}"
+            if xsec:
+                url += f"?xsec_token={xsec}&xsec_source=pc_user"
             notes.append({
                 "note_id": note_id,
                 "title": item.get("display_title", ""),
                 "type": item.get("type", ""),
-                "cover": cover.get("url", "") or cover.get("url_pre", "") or "",
-                "url": f"{XHS_BASE_URL}/explore/{note_id}",
+                "cover": cover.get("url", "") or cover.get("url_pre", "")
+                or cover.get("url_default", "") or "",
+                "likes": _parse_count(interact.get("liked_count", 0)),
+                "xsec_token": xsec,
+                "url": url,
             })
         return {
             "notes": notes,

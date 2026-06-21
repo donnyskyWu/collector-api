@@ -39,6 +39,16 @@ class AccountRepository:
         所有未在 fields 中传入的列将被设置为默认值。
         如需部分更新，请使用 update_status / update_credential / touch。
         """
+        # 防御: 阻止覆盖已存在账号 (调用方应使用 update 系列 API)
+        with self._store.connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM accounts WHERE account_id = ?", (account_id,),
+            ).fetchone()
+            if existing:
+                raise ValueError(
+                    f"账号 {account_id} 已存在, 拒绝 INSERT OR REPLACE。"
+                    f"请使用 update_credential / update_status / update_identity / touch 更新"
+                )
         now = fields.pop("now", _now())
         with self._store.connect() as conn:
             conn.execute(
@@ -128,5 +138,6 @@ class AccountRepository:
 
 
 def _now() -> str:
-    from datetime import datetime
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # P1-9: 统一 UTC,避免容器 TZ 改变后排序错乱
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
