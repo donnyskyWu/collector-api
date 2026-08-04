@@ -5,6 +5,10 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+# Playwright 在 Windows 下依赖 subprocess；uvicorn 默认 SelectorEventLoop 会触发 NotImplementedError
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -75,14 +79,21 @@ async def lifespan(app: FastAPI):
             logger.warning("抖音保活策略加载失败: %s", e)
 
         try:
+            from platforms.douyin.keepalive import DouyinFrontKeepAlive
+            patrol_engine.register_strategy(DouyinFrontKeepAlive())
+        except Exception as e:
+            logger.warning("抖音前台保活策略加载失败: %s", e)
+
+        try:
             from platforms.bilibili.keepalive import BilibiliKeepAlive
             patrol_engine.register_strategy(BilibiliKeepAlive())
         except Exception as e:
             logger.warning("B站保活策略加载失败: %s", e)
 
         try:
-            from platforms.kuaishou.keepalive import KuaishouKeepAlive
+            from platforms.kuaishou.keepalive import KuaishouKeepAlive, KuaishouFrontKeepAlive
             patrol_engine.register_strategy(KuaishouKeepAlive())
+            patrol_engine.register_strategy(KuaishouFrontKeepAlive())
         except Exception as e:
             logger.warning("快手保活策略加载失败: %s", e)
 
@@ -105,8 +116,9 @@ async def lifespan(app: FastAPI):
             logger.warning("公众号保活策略加载失败: %s", e)
 
         try:
-            from platforms.xiaohongshu.keepalive import XiaohongshuKeepAlive
+            from platforms.xiaohongshu.keepalive import XiaohongshuKeepAlive, XiaohongshuCpKeepAlive
             patrol_engine.register_strategy(XiaohongshuKeepAlive())
+            patrol_engine.register_strategy(XiaohongshuCpKeepAlive())
         except Exception as e:
             logger.warning("小红书保活策略加载失败: %s", e)
 
@@ -134,6 +146,21 @@ async def lifespan(app: FastAPI):
         # QR 失败: 降级但不阻断,管理界面会显示
         logger.error("QR 管理器启动失败: %s (扫码登录不可用)", e)
 
+    # 启动微信公众号按作者采集单 Worker
+    wechat_mp_worker = None
+    wechat_mp_author_scheduler = None
+    try:
+        from platforms.wechat_mp.collection_service import collect_author_articles
+        from platforms.wechat_mp.task_queue import get_task_worker
+
+        wechat_mp_worker = get_task_worker()
+        await wechat_mp_worker.start(collect_author_articles)
+        from platforms.wechat_mp.author_subscriptions import get_author_scheduler
+        wechat_mp_author_scheduler = get_author_scheduler()
+        await wechat_mp_author_scheduler.start()
+    except Exception as e:
+        logger.error("公众号采集队列启动失败: %s", e)
+
     logger.info("服务就绪, 监听 %s:%d", settings.HOST, settings.PORT)
     logger.info("=" * 50)
     yield
@@ -156,6 +183,10 @@ async def lifespan(app: FastAPI):
         await _safe_stop("Webhook 派发器", stop_webhook_dispatcher())
     except Exception:
         pass
+    if wechat_mp_author_scheduler:
+        await _safe_stop("公众号作者调度器", wechat_mp_author_scheduler.stop())
+    if wechat_mp_worker:
+        await _safe_stop("公众号采集队列", wechat_mp_worker.stop())
     logger.info("服务已关闭")
 
 
@@ -331,4 +362,12 @@ async def api_auth_keys():
 
 
 if __name__ == "__main__":
-    uvicorn.run("app.main:app", host=settings.HOST, port=settings.PORT, reload=True)
+    # Playwright 浏览器实例是进程级单例，多 workers 会重复创建
+    # （每个 worker 启动独立的 Chrome，高并发消耗内存）
+    # 如需水平扩展，建议用 Docker 多容器部署而非多 workers
+    uvicorn.run(
+        "app.main:app",
+        host=settings.HOST,
+        port=settings.PORT,
+        reload=True,
+    )

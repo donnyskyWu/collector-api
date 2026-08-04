@@ -75,10 +75,11 @@ def request(
     Raises:
         RuntimeError: 限流/熔断/签名失败/API 错误
     """
-    # 1. 防封检查
-    allowed, reason = _guardian.check(account_id)
-    if not allowed:
-        raise RuntimeError(f"请求被拒绝 ({reason})")
+    # 1. 防封检查（阻塞等待配额，避免 burst 时直接 account_rate_limit）
+    try:
+        _guardian.acquire(account_id)
+    except RuntimeError as e:
+        raise RuntimeError(str(e))
 
     # 2. 获取 Cookie
     registry = get_registry()

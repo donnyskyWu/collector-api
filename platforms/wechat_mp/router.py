@@ -132,17 +132,18 @@ async def article_download(
 async def article_collect(
     account_name: str = Query(..., description="公众号名称"),
     account_id: str = Query(..., description="会话账号ID"),
-    limit: int = Query(10, description="采集数量上限"),
+    limit: int = Query(10, ge=1, le=100, description="采集数量上限"),
 ):
     """批量采集公众号历史文章 (增强), 自动存入 DB"""
     import asyncio
     try:
         session = _get_session(account_id)
         from .scraper import discover_articles_by_account, collect_single_article
-        from .db import save_article
+        from .db import get_article_urls, save_article
+        known_urls = get_article_urls(account_name)
         loop = asyncio.get_running_loop()
         preview = await loop.run_in_executor(
-            None, discover_articles_by_account, account_name, session, limit, set()
+            None, discover_articles_by_account, account_name, session, limit, known_urls
         )
         results = list(preview.get("results") or [])
         articles = []
@@ -163,6 +164,7 @@ async def article_collect(
             "task_id": uuid.uuid4().hex[:12],
             "account_name": account_name,
             "status": "completed",
+            "stop_reason": preview.get("stop_reason", "exhausted"),
             "total": len(results),
             "collected": len(articles),
             "articles": articles[:5],
@@ -227,14 +229,43 @@ async def articles_with_data(
 
 @internal_router.get("/login/status")
 async def login_status(account_id: str = Query(..., description="会话账号ID")):
-    """检查微信公众平台登录状态"""
+    """通过微信后台真实请求检查登录状态。"""
+    import asyncio
+
+    registry = get_registry()
     try:
         session = _get_session(account_id)
-        if session and session.get("token") and session.get("cookie"):
-            return ok(data={"logged_in": True, "message": "已登录"})
-    except Exception:
-        pass
-    return ok(data={"logged_in": False, "message": "未登录"})
+    except Exception as exc:
+        logger.warning("公众号账号 %s 缺少可用登录凭据：%s", account_id, exc)
+        registry.mark_expired(account_id)
+        return ok(data={"logged_in": False, "message": "登录态已失效，请重新扫码"})
+
+    from .scraper import validate_session
+    try:
+        probe = await asyncio.wait_for(
+            asyncio.to_thread(
+                validate_session,
+                session["cookie"],
+                session["token"],
+                10,
+                False,
+            ),
+            timeout=15,
+        )
+    except Exception as exc:
+        logger.warning("公众号账号 %s 真实探活失败：%s", account_id, exc)
+        return ok(data={"logged_in": None, "message": "暂时无法确认登录状态"})
+
+    if probe.get("valid") is True:
+        registry.touch(account_id)
+        return ok(data={"logged_in": True, "message": "登录态有效"})
+    if probe.get("expired") is not True:
+        return ok(data={
+            "logged_in": None,
+            "message": probe.get("message", "暂时无法确认登录状态"),
+        })
+    registry.mark_expired(account_id)
+    return ok(data={"logged_in": False, "message": "登录态已失效，请重新扫码"})
 
 
 # ═══════════ 采集任务状态查询 (保留) ═══════════
@@ -409,5 +440,321 @@ async def article_stats(
             "_restricted": ["read_count", "like_count", "share_count", "comment_count", "favorite_count"],
             "_restricted_note": "阅读/点赞/在看等互动数据需调用 mp/getappmsgext，依赖手机微信端 appmsg_token+cookie（需抓包获取），PC 网页后台登录态无法获取；本接口仅能拿到正文。",
         })
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+# ═══════════ 官方 API（AppID + AppSecret）═══════════
+# 适用于已认证的公众号/服务号，通过 access_token 调用微信官方接口
+
+def _get_official_credential(account_id: str) -> tuple[str, str]:
+    """从注册表获取 AppID + AppSecret"""
+    reg = get_registry()
+    cred = reg.get_credential(account_id) if account_id else None
+    if not cred or not cred.get("appid") or not cred.get("secret"):
+        raise AuthError("未配置官方 API 凭证，请先通过 /login/official 导入 AppID + AppSecret")
+    return cred["appid"], cred["secret"]
+
+
+@internal_router.post("/login/official",
+                      summary="官方 API 登录 (AppID + AppSecret)",
+                      description="通过 AppID + AppSecret 获取 access_token，适用于已认证公众号/服务号。"
+                                  "可获取全量粉丝列表、文章数据统计、用户分析等。")
+async def login_official(
+    appid: str = Query(..., description="公众号 AppID"),
+    secret: str = Query(..., description="公众号 AppSecret"),
+    nickname: str = Query("", description="账号昵称（可选）"),
+):
+    """官方 API 登录：验证 AppID + AppSecret 并保存凭证"""
+    from . import official_api
+    try:
+        # 验证凭证有效性
+        info = official_api.get_account_info(appid, secret)
+        reg = get_registry()
+        account_id = reg.create(
+            "wechat_mp",
+            {"appid": appid, "secret": secret},
+            identity={"appid": appid},
+            nickname=nickname or f"公众号-{appid[:6]}",
+        )
+        return ok(data={
+            "account_id": account_id,
+            "valid": info.get("valid", False),
+            "callback_ips": info.get("callback_ips", []),
+            "message": "官方 API 凭证验证成功",
+        })
+    except RuntimeError as e:
+        raise AuthError(str(e))
+
+
+@internal_router.get("/official/verify",
+                     summary="验证官方 API 凭证有效性")
+async def official_verify(
+    account_id: str = Query(..., description="账号 ID"),
+):
+    """验证官方 API 凭证是否有效"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        info = official_api.get_account_info(appid, secret)
+        return ok(data=info)
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/follower-list",
+                     summary="全量粉丝 openid 列表 (官方 API)",
+                     description="通过官方 API 获取全部粉丝 openid（分页自动合并），每次最多返回 10000 个。")
+async def official_follower_list(
+    account_id: str = Query(..., description="账号 ID"),
+    page: int = Query(1, ge=1, description="页码（每页 10000）"),
+):
+    """获取全量粉丝 openid 列表"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        # 分页获取
+        next_openid = ""
+        all_openids = []
+        current_page = 1
+        while current_page < page:
+            result = official_api.get_follower_list(appid, secret, next_openid=next_openid)
+            all_openids.extend(result["data"])
+            next_openid = result.get("next_openid", "")
+            if not next_openid or result["count"] == 0:
+                break
+            current_page += 1
+
+        # 获取目标页
+        result = official_api.get_follower_list(appid, secret, next_openid=next_openid)
+        return ok(data={
+            "total": result["total"],
+            "count": result["count"],
+            "page": page,
+            "next_openid": result.get("next_openid", ""),
+            "openids": result["data"],
+        })
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/follower-info",
+                     summary="粉丝详情 (官方 API)",
+                     description="获取单个粉丝详情（昵称/头像/地区/语言/关注时间等）。")
+async def official_follower_info(
+    account_id: str = Query(..., description="账号 ID"),
+    openid: str = Query(..., description="粉丝 openid"),
+):
+    """获取单个粉丝详情"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        info = official_api.get_follower_info(appid, secret, openid)
+        return ok(data=info)
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.post("/official/follower-batch",
+                      summary="批量获取粉丝详情 (官方 API)",
+                      description="批量获取粉丝详情，每次最多 100 个 openid。")
+async def official_follower_batch(
+    account_id: str = Query(..., description="账号 ID"),
+    openids: list[str] = Query(..., description="粉丝 openid 列表（最多 100 个）", max_length=100),
+):
+    """批量获取粉丝详情"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        users = official_api.batch_get_follower_info(appid, secret, openids)
+        return ok(data={"count": len(users), "users": users})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/article-stats",
+                     summary="文章数据统计 (官方 API)",
+                     description="获取图文群发每日数据（阅读/分享/收藏），最大跨度 1 天。需已认证公众号。")
+async def official_article_stats(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（与 begin_date 同一天）"),
+):
+    """获取文章数据统计（getarticlesummary）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_article_summary(appid, secret, begin_date, end_date)
+        return ok(data={"count": len(data), "articles": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/article-total",
+                     summary="文章群发总数据 (官方 API)",
+                     description="获取图文群发总数据（含多图文各篇明细），最大跨度 1 天。需已认证公众号。")
+async def official_article_total(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（与 begin_date 同一天）"),
+):
+    """获取图文群发总数据（getarticletotal）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_article_total(appid, secret, begin_date, end_date)
+        return ok(data={"count": len(data), "articles": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/user-analysis",
+                     summary="用户分析数据 (官方 API)",
+                     description="获取用户增减数据（新增/取关/净增），最大跨度 7 天。需已认证公众号。")
+async def official_user_analysis(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（最大跨度 7 天）"),
+):
+    """获取用户分析数据（getusersummary）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_user_summary(appid, secret, begin_date, end_date)
+        return ok(data={"count": len(data), "stats": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/user-cumulate",
+                     summary="累计用户数据 (官方 API)",
+                     description="获取累计关注用户数，最大跨度 7 天。需已认证公众号。")
+async def official_user_cumulate(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（最大跨度 7 天）"),
+):
+    """获取累计用户数据（getusercumulate）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_user_cumulate(appid, secret, begin_date, end_date)
+        return ok(data={"count": len(data), "stats": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/freepublish-list",
+                     summary="已发布消息列表 (官方 API)",
+                     description="freepublish/batchget：获取已成功发布的消息列表，每次最多 20 条。"
+                                 "默认 no_content=1 不返回正文。")
+async def official_freepublish_list(
+    account_id: str = Query(..., description="账号 ID"),
+    offset: int = Query(0, ge=0, description="偏移量"),
+    count: int = Query(20, ge=1, le=20, description="数量（1-20）"),
+    no_content: int = Query(1, ge=0, le=1, description="1=不返回正文，0=返回正文"),
+):
+    """获取已发布消息列表（freepublish/batchget）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_freepublish_batch(appid, secret, offset, count, no_content)
+        if data.get("item_count", 0) == 0 and offset == 0:
+            return ok(data={
+                **data,
+                "_note": "暂无已发布内容（batchget 仅含未开启群发通知的发布记录，或账号尚未发布）",
+            })
+        return ok(data=data)
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/freepublish-article",
+                     summary="已发布图文详情 (官方 API)",
+                     description="freepublish/getarticle：按 article_id 获取已发布图文完整内容。")
+async def official_freepublish_article(
+    account_id: str = Query(..., description="账号 ID"),
+    article_id: str = Query(..., description="发布记录 article_id（batchget 返回）"),
+):
+    """获取已发布图文详情（freepublish/getarticle）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_freepublish_article(appid, secret, article_id.strip())
+        if not data.get("news_items"):
+            return ok(data={
+                **data,
+                "_note": f"article_id={article_id} 未返回图文条目（可能已删除或 ID 无效）",
+            })
+        return ok(data=data)
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/article-total-detail",
+                     summary="发表内容详细数据 (官方 API)",
+                     description="getarticletotaldetail：按发表日期查询单篇文章指标。"
+                                 "仅支持 1 天范围；数据自 2025-11-01 起有效。")
+async def official_article_total_detail(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（须与 begin_date 同一天）"),
+):
+    """获取发表内容详细数据（getarticletotaldetail）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_article_total_detail(appid, secret, begin_date, end_date)
+        if not data:
+            return ok(data={
+                "count": 0,
+                "articles": [],
+                "_note": f"{begin_date} 当日无发表内容或统计尚未生成（数据自 2025-11-01 起）",
+            })
+        return ok(data={"count": len(data), "articles": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/biz-summary",
+                     summary="发表内容概况总数据 (官方 API)",
+                     description="getbizsummary：账号级发表内容汇总，日期范围最长 30 天。"
+                                 "数据自 2025-11-01 起有效。")
+async def official_biz_summary(
+    account_id: str = Query(..., description="账号 ID"),
+    begin_date: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD（最大跨度 30 天）"),
+):
+    """获取发表内容概况总数据（getbizsummary）"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_biz_summary(appid, secret, begin_date, end_date)
+        if not data:
+            return ok(data={
+                "count": 0,
+                "stats": [],
+                "_note": f"{begin_date}~{end_date} 无概况数据（数据自 2025-11-01 起）",
+            })
+        return ok(data={"count": len(data), "stats": data})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@internal_router.get("/official/material-list",
+                     summary="素材列表 (官方 API)",
+                     description="获取公众号素材列表（图文/图片/语音/视频），每次最多 20 条。")
+async def official_material_list(
+    account_id: str = Query(..., description="账号 ID"),
+    media_type: str = Query("news", description="素材类型: news/image/voice/video"),
+    offset: int = Query(0, ge=0, description="偏移量"),
+    count: int = Query(20, ge=1, le=20, description="数量（1-20）"),
+):
+    """获取素材列表"""
+    from . import official_api
+    try:
+        appid, secret = _get_official_credential(account_id)
+        data = official_api.get_material_list(appid, secret, media_type, offset, count)
+        return ok(data=data)
     except RuntimeError as e:
         raise UpstreamError(str(e))

@@ -62,6 +62,9 @@ class BrowserManager:
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
+                    "--no-proxy-server",
+                    "--proxy-server='direct://'",
+                    "--proxy-bypass-list=*",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-web-security",
@@ -112,13 +115,20 @@ class BrowserManager:
 
     # ── Cookie 注入 ──
 
-    async def inject_cookies(self):
-        """将保存的 Cookie 注入当前浏览器上下文。"""
+    async def inject_cookies(self, cookies: list[dict] | None = None):
+        """将 Cookie 注入当前浏览器上下文（默认使用全局 CookieManager）。"""
         from .cookie_manager import cookie_manager
 
-        if not cookie_manager.exists or not self._context:
+        if not self._context:
             return
-        await self._context.add_cookies(cookie_manager.cookies)
+        to_inject = cookies
+        if to_inject is None:
+            if not cookie_manager.exists:
+                return
+            to_inject = cookie_manager.cookies
+        if not to_inject:
+            return
+        await self._context.add_cookies(to_inject)
 
     async def save_current_cookies(self):
         """保存当前浏览器的 Cookie。"""

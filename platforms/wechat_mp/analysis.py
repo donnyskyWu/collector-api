@@ -55,10 +55,46 @@ def _extract_json_object(html: str, key: str) -> dict[str, Any]:
             if depth == 0:
                 blob = html[start:i + 1]
                 try:
-                    return json.loads(blob)
+                    parsed = json.loads(blob)
+                    return parsed if isinstance(parsed, dict) else {}
                 except Exception:
                     return {}
     return {}
+
+
+def _extract_article_data(html: str) -> dict[str, Any]:
+    """从图文分析页 HTML 提取 articleData（兼容 window.wx.cgiData 嵌套结构）。"""
+    article = _extract_json_object(html, "articleData")
+    if article.get("article_data_new"):
+        return article
+
+    cgi_data = _extract_json_object(html, "wx.cgiData")
+    nested = cgi_data.get("articleData") if isinstance(cgi_data, dict) else None
+    if isinstance(nested, dict) and nested.get("article_data_new"):
+        return nested
+
+    adn = _extract_json_object(html, "article_data_new")
+    if adn:
+        return {"article_data_new": adn, **article}
+    return article
+
+
+def _diagnose_parse_failure(html: str, msgid: str, publish_date: str) -> str:
+    if "请重新登录" in html or "重新登录" in html:
+        return "已保存登录态已失效，请重新扫码登录。"
+    if "无权限" in html or "没有权限" in html:
+        return "当前账号无图文分析权限，请使用有数据权限的管理员账号登录。"
+    if len(html) < 500:
+        return (
+            f"图文分析页返回异常（msgid={msgid}, publish_date={publish_date}），"
+            "请确认发表日期与 msgid 格式 appmsgid_itemidx 正确。"
+        )
+    if "wx.cgiData" not in html and "articleData" not in html:
+        return "未能从图文分析页解析数据（页面结构已变更）。"
+    return (
+        f"未能从图文分析页解析数据（msgid={msgid}, publish_date={publish_date}；"
+        "账号无权限或参数不正确）。"
+    )
 
 
 def _fetch_analysis_html(token: str, cookie: str, msgid: str, publish_date: str,
@@ -116,9 +152,9 @@ def get_article_analysis(session: dict[str, str], msgid: str, publish_date: str)
     if "请重新登录" in html or "重新登录" in html:
         raise RuntimeError("已保存登录态已失效，请重新扫码登录。")
 
-    article = _extract_json_object(html, "articleData")
-    if not article:
-        raise RuntimeError("未能从图文分析页解析数据（账号无权限或页面结构变更）。")
+    article = _extract_article_data(html)
+    if not article or not article.get("article_data_new"):
+        raise RuntimeError(_diagnose_parse_failure(html, msgid, publish_date))
 
     adn = article.get("article_data_new", {}) or {}
     subs = article.get("subs_transform", {}) or {}

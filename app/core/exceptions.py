@@ -27,6 +27,12 @@ class ApiError(Exception):
         self.message = message
         self.http_status = http_status or ERROR_CODE_HTTP_MAP.get(code, 500)
 
+    def __str__(self) -> str:
+        return self.message
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(code={self.code}, message={self.message!r})"
+
 
 class AuthError(ApiError):
     def __init__(self, message: str = "认证失败"):

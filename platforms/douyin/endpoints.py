@@ -18,6 +18,7 @@ ENDPOINTS_NEEDING_SIGN = {
 
 # ─── API 端点 ────────────────────────────────────────────────
 USER_PROFILE = f"{DOUYIN_DOMAIN}/aweme/v1/web/user/profile/other/"
+USER_PROFILE_SELF = f"{DOUYIN_DOMAIN}/aweme/v1/web/user/profile/self/"
 USER_POST = f"{DOUYIN_DOMAIN}/aweme/v1/web/aweme/post/"
 USER_FAVORITE = f"{DOUYIN_DOMAIN}/aweme/v1/web/aweme/favorite/"
 USER_FOLLOWING = f"{DOUYIN_DOMAIN}/aweme/v1/web/user/following/list/"
@@ -25,6 +26,7 @@ USER_FOLLOWER = f"{DOUYIN_DOMAIN}/aweme/v1/web/user/follower/list/"
 POST_DETAIL = f"{DOUYIN_DOMAIN}/aweme/v1/web/aweme/detail/"
 USER_COLLECTION = f"{DOUYIN_DOMAIN}/aweme/v1/web/aweme/listcollection/"
 GENERAL_SEARCH = f"{DOUYIN_DOMAIN}/aweme/v1/web/general/search/single/"
+SEARCH_STREAM = f"{DOUYIN_DOMAIN}/aweme/v1/web/general/search/stream/"
 LIVE_FEED = f"{DOUYIN_DOMAIN}/webcast/web/feed/follow/"
 USER_SEARCH = f"{DOUYIN_DOMAIN}/aweme/v1/web/discover/search/"
 

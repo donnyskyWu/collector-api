@@ -30,6 +30,12 @@ from uuid import uuid4
 
 import httpx
 
+try:
+    from curl_cffi import requests as curlf
+    HAS_CURL_CFFI = True
+except ImportError:
+    HAS_CURL_CFFI = False
+
 PC_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -50,10 +56,10 @@ COOKIE_FILE = os.environ.get(
 )
 
 
-def _build_cookie_jar() -> httpx.Cookies:
+def _build_cookie_jar(cookie: str | None = None) -> httpx.Cookies:
     """构建 httpx Cookies 对象，优先级：环境变量 > 持久化文件"""
     jar = httpx.Cookies()
-    env_val = os.environ.get("KUAI_SHOU_COOKIE", "")
+    env_val = cookie or os.environ.get("KUAI_SHOU_COOKIE", "")
     if env_val:
         for item in env_val.split(";"):
             item = item.strip()
@@ -70,6 +76,17 @@ def _build_cookie_jar() -> httpx.Cookies:
         except (json.JSONDecodeError, KeyError):
             pass
     return jar
+
+
+def _cookie_str_to_dict(cookie_str: str) -> dict:
+    """Cookie 字符串转 dict（用于 curl_cffi）"""
+    cookies = {}
+    for item in cookie_str.split(";"):
+        item = item.strip()
+        if "=" in item:
+            k, v = item.split("=", 1)
+            cookies[k.strip()] = v.strip()
+    return cookies
 
 
 def _has_cookie() -> bool:
@@ -210,6 +227,7 @@ def _to_parse_video(photo: dict) -> dict:
 def _to_search_video(feed: dict) -> dict:
     """对齐文档 3.1.3 关键字搜索 的响应格式"""
     photo = feed.get("photo") or {}
+    author = feed.get("author") or photo.get("author") or {}
     pid = photo.get("id", "")
     covers = photo.get("coverUrls") or []
     cover_url = covers[0].get("url", "") if covers else photo.get("coverUrl", "")
@@ -219,14 +237,27 @@ def _to_search_video(feed: dict) -> dict:
         "photo_id": pid,
         "title": photo.get("caption", ""),
         "description": photo.get("caption", ""),
-        "author_name": "",
-        "author_id": "",
+        "author_name": author.get("name", ""),
+        "author_id": author.get("id", ""),
         "publish_time": _ts_to_str(photo.get("timestamp", 0)),
         "video_url": _extract_video_url(photo),
         "cover_url": cover_url,
         "duration": duration_ms // 1000,
         "like_count": _num(photo.get("likeCount", 0)),
         "comment_count": _num(photo.get("commentCount", 0)),
+    }
+
+
+def _to_search_user(feed: dict) -> dict:
+    """对齐新版 REST search/user 响应格式"""
+    return {
+        "user_id": feed.get("user_id", ""),
+        "user_name": feed.get("user_name", ""),
+        "headurl": feed.get("headurl", ""),
+        "is_following": bool(feed.get("isFollowing", False)),
+        "user_text": feed.get("user_text", ""),
+        "living": feed.get("livingInfo", {}).get("living", False) if isinstance(feed.get("livingInfo"), dict) else False,
+        "verified_detail": feed.get("verifiedDetail", ""),
     }
 
 
@@ -308,9 +339,12 @@ async def parse_from_share_url(share_url: str) -> dict:
 # 对应: GET /external/kuaishou/user-videos
 
 
-async def get_user_works(user_id: str, cursor: str = "", max_pages: int = 5) -> dict:
-    if not _has_cookie():
-        return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量 或 配置 kuaishou_cookies.json")
+def _user_works_sync(
+    user_id: str, cursor: str, max_pages: int, cookie_str: str
+) -> dict:
+    """同步函数: POST /rest/v/profile/feed (curl_cffi chrome131 impersonate)"""
+    if not HAS_CURL_CFFI:
+        raise RuntimeError("需要 curl_cffi 支持")
 
     h = {
         "User-Agent": PC_UA, "Content-Type": "application/json",
@@ -318,90 +352,262 @@ async def get_user_works(user_id: str, cursor: str = "", max_pages: int = 5) -> 
         "Origin": DOMAIN_WWW,
         "Referer": f"{DOMAIN_WWW}/new-reco?source=NewReco",
     }
-    all_videos = []
-    jar = _build_cookie_jar()
-    async with httpx.AsyncClient(timeout=15, cookies=jar) as client:
-        for _ in range(max_pages):
-            r = await client.post(
-                f"{DOMAIN_WWW}/rest/v/profile/feed", headers=h,
-                json={"user_id": user_id, "pcursor": cursor, "page": "profile"},
-            )
-            r.raise_for_status()
-            d = r.json()
-            if d.get("result") != 1:
-                return _err(40006, f"API 返回 result={d.get('result')}")
-            feeds = d.get("feeds", [])
-            if not feeds:
-                break
-            for f in feeds:
-                all_videos.append(_to_user_video(f))
-            cursor = d.get("pcursor", "")
-            if not cursor or cursor == "no_more":
-                break
-            time.sleep(0.5)
 
-    return _ok({
+    s = curlf.Session()
+    if cookie_str:
+        for k, v in _cookie_str_to_dict(cookie_str).items():
+            s.cookies.set(k, v, domain=".kuaishou.com")
+
+    all_videos = []
+    for _ in range(max_pages):
+        r = s.post(
+            f"{DOMAIN_WWW}/rest/v/profile/feed", headers=h,
+            json={"user_id": user_id, "pcursor": cursor, "page": "profile"},
+            impersonate="chrome131", timeout=15,
+        )
+        data = r.json()
+        if data.get("result") != 1:
+            raise RuntimeError(f"API 返回 result={data.get('result')}")
+        feeds = data.get("feeds", [])
+        if not feeds:
+            break
+        for f in feeds:
+            all_videos.append(_to_user_video(f))
+        cursor = data.get("pcursor", "")
+        if not cursor or cursor == "no_more":
+            break
+        time.sleep(0.5)
+
+    return {
         "total": len(all_videos),
         "cursor": cursor,
         "videos": all_videos,
-    })
+    }
 
 
-# ── 3. search ─────────────────────────────────────────────
-# 对应: GET /external/kuaishou/search-video
-
-
-async def search(keyword: str, page: str = "1") -> dict:
-    if not _has_cookie():
+async def get_user_works(
+    user_id: str, cursor: str = "", max_pages: int = 5, cookie: str | None = None
+) -> dict:
+    cookie_str = cookie or ""
+    if not cookie_str and not _has_cookie():
         return _err(40002, "需要设置 KUAI_SHOU_COOKIE 环境变量 或 配置 kuaishou_cookies.json")
 
-    h = {
-        "User-Agent": PC_UA, "Content-Type": "application/json",
-        "Accept": "application/json", "Origin": DOMAIN_WWW,
-        "Referer": f"{DOMAIN_WWW}/search/vision?searchKey={quote(keyword, safe='')}",
+    try:
+        import asyncio
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(
+            None, _user_works_sync, user_id, cursor, max_pages, cookie_str,
+        )
+        return _ok(data)
+    except RuntimeError as e:
+        return _err(40006, str(e))
+
+
+# ── 3. search (新 REST + 旧 GraphQL 兜底) ─────────────────
+# 对应: GET /external/kuaishou/search-video
+
+# 新版 POST /rest/v/search/feed 需要 curl_cffi 模拟浏览器 TLS 指纹
+# 如不可用则降级到 GraphQL（httpx）
+
+
+def _pcursor_from_page(page: str) -> str:
+    """将旧版 page 参数转为新版 pcursor"""
+    # page="1" / "search" / "" → 首次请求
+    # 其他 → 游标续传
+    return "" if page in ("", "1", "search") else page
+
+
+def _build_new_search_headers(keyword: str) -> dict:
+    return {
+        "User-Agent": PC_UA,
+        "Content-Type": "application/json;charset=UTF-8",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Origin": DOMAIN_WWW,
+        "Referer": f"{DOMAIN_WWW}/search/{quote(keyword, safe='')}",
     }
+
+
+def _new_search_sync(keyword: str, cookie_str: str, pcursor: str) -> dict | None:
+    """同步函数: POST /rest/v/search/feed (新 REST, curl_cffi)"""
+    if not HAS_CURL_CFFI:
+        return None
+
+    headers = _build_new_search_headers(keyword)
+    body = {"keyword": keyword, "page": "search", "webPageArea": "", "pcursor": pcursor}
+
+    s = curlf.Session()
+    if cookie_str:
+        for k, v in _cookie_str_to_dict(cookie_str).items():
+            s.cookies.set(k, v, domain=".kuaishou.com")
+
+    r = s.post(
+        f"{DOMAIN_WWW}/rest/v/search/feed",
+        headers=headers, json=body, impersonate="chrome131", timeout=15,
+    )
+    data = r.json()
+    result = data.get("result")
+    if result == 1:
+        feeds = data.get("feeds", [])
+        return {
+            "total": len(feeds),
+            "cursor": data.get("pcursor", ""),
+            "searchSessionId": data.get("searchSessionId", ""),
+            "videos": [_to_search_video(f) for f in feeds],
+        }
+    if result == 400002:
+        raise RuntimeError("触发验证码限制")
+    if result == 50:
+        raise RuntimeError("sig4验证失败")
+    if result == 2:
+        raise RuntimeError("登录态失效")
+    raise RuntimeError(f"新版搜索返回 result={result}")
+
+
+def _old_search_sync(keyword: str, cookie_str: str, pg: str) -> dict:
+    """同步函数: GraphQL visionSearchPhoto (旧版, curl_cffi)"""
+    headers = _build_new_search_headers(keyword)
     gql = """
     query Search($kw: String!, $pg: String!) {
       visionSearchPhoto(keyword: $kw, page: $pg) {
         result
         feeds {
+          author { id name }
           photo {
             __typename
-            ... on PhotoEntity {
-              id caption viewCount likeCount
-              coverUrl photoUrls { url } timestamp duration
-            }
-            ... on recoPhotoEntity {
-              id caption viewCount likeCount coverUrl
-            }
+            ... on PhotoEntity { id caption viewCount likeCount coverUrl photoUrls { url } timestamp duration }
+            ... on recoPhotoEntity { id caption viewCount likeCount coverUrl }
           }
         }
         pcursor
       }
     }
     """
-    async with httpx.AsyncClient(timeout=15, cookies=_build_cookie_jar()) as client:
-        r = await client.post(
-            f"{DOMAIN_WWW}/graphql", headers=h,
-            json={"query": gql, "variables": {"kw": keyword, "pg": page}},
-        )
-    r.raise_for_status()
-    d = r.json()
+    body = {"query": gql, "variables": {"kw": keyword, "pg": pg}}
 
-    if "errors" in d:
-        msg = d["errors"][0].get("message", str(d["errors"][0]))
-        return _err(40006, msg)
+    if HAS_CURL_CFFI:
+        s = curlf.Session()
+        if cookie_str:
+            for k, v in _cookie_str_to_dict(cookie_str).items():
+                s.cookies.set(k, v, domain=".kuaishou.com")
+        r = s.post(f"{DOMAIN_WWW}/graphql", headers=headers, json=body, impersonate="chrome131", timeout=15)
+    else:
+        import httpx
+        jar = httpx.Cookies()
+        for k, v in _cookie_str_to_dict(cookie_str).items():
+            jar.set(k, v, domain=".kuaishou.com", path="/")
+        r = httpx.post(f"{DOMAIN_WWW}/graphql", headers=headers, json=body, cookies=jar, timeout=15)
 
-    raw = d.get("data", {}).get("visionSearchPhoto", {})
+    data = r.json()
+    if "errors" in data:
+        raise RuntimeError(data["errors"][0].get("message", str(data["errors"][0])))
+
+    raw = data.get("data", {}).get("visionSearchPhoto", {})
+    result = raw.get("result")
+    if result not in (1, "1"):
+        raise RuntimeError(f"GraphQL 搜索受限 (result={result})")
+
     feeds = raw.get("feeds", [])
     cursor = raw.get("pcursor", "") or ""
-    videos = [_to_search_video(f) for f in feeds]
-
-    return _ok({
-        "total": len(videos),
+    return {
+        "total": len(feeds),
         "cursor": cursor,
-        "videos": videos,
-    })
+        "searchSessionId": "",
+        "videos": [_to_search_video(f) for f in feeds],
+    }
+
+
+async def search(keyword: str, page: str = "search", cookie: str | None = None,
+                 pcursor: str = "") -> dict:
+    """
+    快手搜索（双层降级）
+    第1层: POST /rest/v/search/feed (新 REST, curl_cffi chrome131 impersonate)
+    第2层: GraphQL visionSearchPhoto (旧版, curl_cffi / httpx)
+    """
+    # 兼容旧版 page 参数
+    resolved_cursor = pcursor or _pcursor_from_page(page)
+    cookie_str = cookie or ""
+
+    # 第1层: 新版 REST
+    if HAS_CURL_CFFI:
+        try:
+            import asyncio
+            loop = asyncio.get_running_loop()
+            data = await loop.run_in_executor(
+                None, _new_search_sync, keyword, cookie_str, resolved_cursor,
+            )
+            if data is not None:
+                return _ok(data)
+        except RuntimeError as e:
+            err_msg = str(e)
+            # 只有在 sig4 失败时才走 GraphQL 兜底
+            if "sig4" not in err_msg:
+                return _err(40006, err_msg)
+
+    # 第2层: 旧版 GraphQL
+    try:
+        import asyncio
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(
+            None, _old_search_sync, keyword, cookie_str,
+            resolved_cursor or "1",
+        )
+        return _ok(data)
+    except RuntimeError as e:
+        return _err(40006, f"搜索失败(兜底): {e}")
+
+
+# ── 3b. search-user (新 REST) ────────────────────────────
+
+
+def _new_search_user_sync(keyword: str, cookie_str: str, pcursor: str) -> dict:
+    """同步函数: POST /rest/v/search/user"""
+    if not HAS_CURL_CFFI:
+        raise RuntimeError("需要 curl_cffi 支持")
+
+    headers = _build_new_search_headers(keyword)
+    body = {"keyword": keyword, "pcursor": pcursor, "searchSessionId": ""}
+
+    s = curlf.Session()
+    if cookie_str:
+        for k, v in _cookie_str_to_dict(cookie_str).items():
+            s.cookies.set(k, v, domain=".kuaishou.com")
+
+    r = s.post(
+        f"{DOMAIN_WWW}/rest/v/search/user",
+        headers=headers, json=body, impersonate="chrome131", timeout=15,
+    )
+    data = r.json()
+    result = data.get("result")
+    if result == 1:
+        users = data.get("users", [])
+        return {
+            "total": len(users),
+            "cursor": data.get("pcursor", ""),
+            "searchSessionId": data.get("searchSessionId", ""),
+            "users": [_to_search_user(u) for u in users],
+        }
+    if result == 400002:
+        raise RuntimeError("触发验证码限制")
+    if result == 2:
+        raise RuntimeError("登录态失效")
+    raise RuntimeError(f"search/user 返回 result={result}")
+
+
+async def search_user(keyword: str, cookie: str | None = None, pcursor: str = "") -> dict:
+    """搜索快手用户（只走新版 REST）"""
+    if not HAS_CURL_CFFI:
+        return _err(40006, "需要 curl_cffi 支持用户搜索")
+
+    try:
+        import asyncio
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(
+            None, _new_search_user_sync, keyword, cookie or "", pcursor,
+        )
+        return _ok(data)
+    except RuntimeError as e:
+        return _err(40006, f"用户搜索失败: {e}")
 
 
 # ── 4. video-download ─────────────────────────────────────

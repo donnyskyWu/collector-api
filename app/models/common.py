@@ -52,7 +52,7 @@ def ok(data: Any = None, message: str = "success") -> dict:
 
 class AccountImportRequest(BaseModel):
     platform: Literal[
-        "wechat_mp", "bilibili", "kuaishou", "xiaohongshu",
+        "wechat_mp", "bilibili", "kuaishou", "kuaishou_front", "xiaohongshu",
         "douyin", "wechat_channels",
     ]
     credential: dict
@@ -99,16 +99,19 @@ class AccountBatchImportRequest(BaseModel):
 class AccountImportCookieRequest(BaseModel):
     """单个 cookie 字符串导入 — 用于用户从浏览器 F12 复制的快捷路径
 
-    仅支持 douyin / kuaishou。其它平台 cookie 字符串解析不出有效凭证。
+    支持所有主流平台：抖音/快手/小红书/B站/视频号。
     """
-    platform: Literal["douyin", "kuaishou"]
-    cookie: str = Field(..., min_length=1, max_length=8192,
+    platform: Literal[
+        "douyin", "douyin_front", "kuaishou", "kuaishou_front",
+        "xiaohongshu", "bilibili", "wechat_channels",
+    ]
+    cookie: str = Field(..., min_length=1, max_length=16384,
                         description="浏览器 F12 → Application → Cookies 复制的 'k=v; k2=v2' 字符串")
     nickname: str = Field(default="", max_length=64)
 
 
 class QrCodeRequest(BaseModel):
     platform: Literal[
-        "wechat_mp", "bilibili", "kuaishou", "xiaohongshu",
-        "douyin", "wechat_channels",
+        "wechat_mp", "bilibili", "kuaishou", "kuaishou_front", "xiaohongshu",
+        "xiaohongshu_cp", "douyin", "douyin_front", "wechat_channels",
     ]

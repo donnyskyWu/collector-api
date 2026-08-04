@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 
@@ -18,6 +19,9 @@ import httpx
 from .config import XHS_API_URL, XHS_BASE_URL
 from .cookie_manager import cookie_manager
 from .signature import signature_generator
+
+# 小红书部分接口返回 HTTP 461 但 JSON code 仍为 0
+_OK_HTTP_STATUSES = {200, 461}
 
 
 def _generate_search_id() -> str:
@@ -35,9 +39,11 @@ class XHSClient:
     Node.js 子进程为签名主引擎，Playwright 浏览器为签名降级方案。
     """
 
-    def __init__(self, _bm=None):
+    def __init__(self, _bm=None, *, cookies: list[dict] | None = None, cookie_str: str = ""):
         # _bm 参数保留兼容，实际不再直接使用
         self._http = None
+        self._cookies_override = cookies
+        self._cookie_str_override = cookie_str or ""
 
     async def _get_http(self) -> httpx.AsyncClient:
         """获取或创建 httpx 客户端。"""
@@ -56,22 +62,36 @@ class XHSClient:
 
     # ── Cookie / a1 ──
 
+    def _effective_cookies(self) -> list[dict]:
+        if self._cookies_override:
+            return self._cookies_override
+        if not cookie_manager.exists:
+            cookie_manager.load()
+        return cookie_manager.cookies
+
+    def _effective_cookie_str(self) -> str:
+        if self._cookie_str_override:
+            return self._cookie_str_override
+        if not cookie_manager.cookie_str:
+            cookie_manager.load()
+        return cookie_manager.cookie_str
+
     def _get_a1(self) -> str:
         """从 Cookie 中提取 a1 值。"""
-        if not cookie_manager.exists:
-            return ""
-        for c in cookie_manager.cookies:
+        for c in self._effective_cookies():
             if c.get("name") == "a1":
                 return c.get("value", "")
-        if cookie_manager.cookie_str and "a1=" in cookie_manager.cookie_str:
-            for part in cookie_manager.cookie_str.split("; "):
+        cookie_str = self._effective_cookie_str()
+        if cookie_str and "a1=" in cookie_str:
+            for part in cookie_str.replace("; ", ";").split(";"):
+                part = part.strip()
                 if part.startswith("a1="):
                     return part[3:]
         return ""
 
     def _cookies_dict(self) -> dict[str, str]:
         """Cookie 列表 → dict。"""
-        return {c.get("name"): c.get("value", "") for c in cookie_manager.cookies}
+        return {c.get("name"): c.get("value", "") for c in self._effective_cookies()}
 
     # ── 核心请求 ──
 
@@ -128,7 +148,7 @@ class XHSClient:
                     content=data_str if data_str else None,
                 )
 
-            if resp.status_code != 200:
+            if resp.status_code not in _OK_HTTP_STATUSES:
                 return await self._request_by_navigation(
                     api_path, method, data, params
                 )
@@ -149,17 +169,118 @@ class XHSClient:
         data: dict | None = None,
         params: dict | None = None,
     ) -> dict | None:
-        """降级方案：导航到页面 + 拦截 XHR 响应。"""
+        """降级方案：导航到页面，从 SSR __INITIAL_STATE__ 提取数据。
+
+        小红书搜索 API 的 HTTP 返回 code≠0 时降级到此方案。
+        搜索笔记的数据在 SSR 的 __INITIAL_STATE__.search.feeds._rawValue 里。
+        其他走 XHR 拦截。
+        """
         from .browser import browser_manager as bm
 
         page = None
         try:
             page = await bm.new_page()
-            await bm.inject_cookies()
+            await bm.inject_cookies(self._effective_cookies())
 
             nav_url = self._api_to_nav_url(api_path, data, params)
             api_pat = self._api_to_pattern(api_path)
 
+            await page.goto(
+                nav_url,
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            # 等待页面完全渲染，SSR 数据在 networkidle 后可用
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            await asyncio.sleep(5)
+
+            # 搜索端点：从 SSR __INITIAL_STATE__ 提取
+            if "/search/" in api_path:
+                is_user_search = "usersearch" in api_path
+                if is_user_search:
+                    # 用户搜索：搜 __INITIAL_STATE__.search.userLists
+                    result = await page.evaluate("""() => {
+                        const s = window.__INITIAL_STATE__;
+                        if (!s || !s.search) return null;
+                        const search = s.search;
+                        let users = [];
+                        // 尝试从 userLists 获取
+                        if (search.userLists && search.userLists._rawValue) {
+                            users = search.userLists._rawValue;
+                        }
+                        return {code: 0, data: {users: users, has_more: false}};
+                    }""")
+                else:
+                    # 笔记搜索：从 feeds._rawValue 提取
+                    result = await page.evaluate("""() => {
+                        const s = window.__INITIAL_STATE__;
+                        if (!s || !s.search) return null;
+                        const search = s.search;
+                        let feeds = [];
+                        if (search.feeds && search.feeds._rawValue) {
+                            feeds = search.feeds._rawValue;
+                        }
+                        // 格式化为 API 响应兼容格式
+                        const items = feeds.map(f => ({
+                            model_type: f.modelType || 'note',
+                            id: f.id || '',
+                            note_card: f.noteCard || {},
+                            xsec_token: f.xsecToken || '',
+                        }));
+                        const has_more = search.hasMore && search.hasMore._rawValue;
+                        return {
+                            code: 0,
+                            data: {items: items, has_more: !!has_more}
+                        };
+                    }""")
+                return result
+
+            # 用户信息端点：从 SSR __INITIAL_STATE__.user 提取
+            if api_path in ("/api/sns/web/v2/user/me", "/api/sns/web/v1/user/otherinfo"):
+                result = await page.evaluate("""() => {
+                    const s = window.__INITIAL_STATE__;
+                    if (!s || !s.user) return null;
+                    const u = s.user;
+                    // 支持 Vue ref 和 plain object
+                    const raw = u.userInfo || u.user || u;
+                    const info = raw._rawValue || raw;
+                    if (!info || !info.user_id) return null;
+                    return {
+                        code: 0,
+                        data: {
+                            user_id: info.user_id,
+                            nickname: info.nickname || '',
+                            avatar: info.avatar || '',
+                            fans: info.fans || 0,
+                            follow: info.follow || 0,
+                            notes: info.notes || 0,
+                            ip_location: info.ip_location || '',
+                        }
+                    };
+                }""")
+                if result:
+                    return result
+
+            # 用户作品端点：SSR __INITIAL_STATE__.user.notes
+            if "/user_posted" in api_path:
+                result = await page.evaluate("""() => {
+                    const s = window.__INITIAL_STATE__;
+                    if (!s || !s.user) return null;
+                    const userData = s.user;
+                    const notes = (userData.notes && userData.notes._rawValue) || userData.notes || [];
+                    if (!notes.length) return null;
+                    return {
+                        code: 0,
+                        data: {items: notes, has_more: true, cursor: ''}
+                    };
+                }""")
+                if result:
+                    return result
+
+            # 兜底：拦截 XHR 响应（原逻辑）
             async with page.expect_response(
                 lambda r, p=api_pat: p in r.url,
                 timeout=25000,
@@ -171,8 +292,8 @@ class XHSClient:
                 )
 
             response = await resp_info.value
-            result = await response.json()
-            return result if result and result.get("code") == 0 else None
+            nav_result = await response.json()
+            return nav_result if nav_result and nav_result.get("code") == 0 else None
         except Exception:
             return None
         finally:
@@ -356,7 +477,7 @@ class XHSClient:
         page = None
         try:
             page = await bm.new_page()
-            await bm.inject_cookies()
+            await bm.inject_cookies(self._effective_cookies())
             url = (
                 f"{XHS_BASE_URL}/explore/{note_id}"
                 f"?xsec_token={xsec_token}&xsec_source=pc_feed"
@@ -427,24 +548,40 @@ class XHSClient:
             return None
         d = me["data"]
         uid = d.get("user_id", "") or d.get("userId", "")
+        is_guest = d.get("guest") is True
         followers = following = interaction = 0
-        info = await self._request("/api/sns/web/v1/user/selfinfo", method="GET", check_code=False)
-        if info and info.get("data"):
-            for i in info["data"].get("interactions", []) or []:
-                ct = _parse_count(i.get("count", 0))
-                t = i.get("type")
-                if t == "fans":
-                    followers = ct
-                elif t == "follows":
-                    following = ct
-                elif t == "interaction":
-                    interaction = ct
+        nickname = d.get("nickname", "")
+        avatar = d.get("images", "")
+        desc = d.get("desc", "")
+
+        if not is_guest:
+            info = await self._request("/api/sns/web/v1/user/selfinfo", method="GET", check_code=False)
+            if info and info.get("data"):
+                for i in info["data"].get("interactions", []) or []:
+                    ct = _parse_count(i.get("count", 0))
+                    t = i.get("type")
+                    if t == "fans":
+                        followers = ct
+                    elif t == "follows":
+                        following = ct
+                    elif t == "interaction":
+                        interaction = ct
+            elif uid:
+                profile = await self.get_user_info(uid)
+                if profile:
+                    followers = profile.get("followers", 0)
+                    following = profile.get("following", 0)
+                    nickname = profile.get("nickname") or nickname
+                    avatar = profile.get("avatar") or avatar
+                    desc = profile.get("desc") or desc
+
         return {
             "user_id": uid,
+            "guest": is_guest,
             "red_id": d.get("red_id", ""),
-            "nickname": d.get("nickname", ""),
-            "avatar": d.get("images", ""),
-            "desc": d.get("desc", ""),
+            "nickname": nickname,
+            "avatar": avatar,
+            "desc": desc,
             "gender": d.get("gender"),
             "followers": followers,
             "following": following,
@@ -471,29 +608,44 @@ class XHSClient:
             params=params,
         )
         if not result:
-            return {"notes": [], "has_more": False, "cursor": ""}
-        data = result.get("data", {})
-        items = data.get("notes", [])
+            return {
+                "notes": [],
+                "has_more": False,
+                "cursor": "",
+                "error": "user_posted API 无响应，请确认 Cookie 已完整登录（非游客态 guest）",
+            }
+        data = result.get("data") or {}
+        items = data.get("notes") or []
         notes = []
         for item in items:
-            note_id = item.get("note_id", "")
+            note_id = item.get("note_id") or item.get("id") or ""
             if not note_id:
                 continue
             cover = item.get("cover", {}) or {}
             interact = item.get("interact_info", {}) or {}
             xsec = item.get("xsec_token", "")
+            cover_url = (
+                cover.get("url", "")
+                or cover.get("url_pre", "")
+                or cover.get("url_default", "")
+                or ""
+            )
             url = f"{XHS_BASE_URL}/explore/{note_id}"
             if xsec:
                 url += f"?xsec_token={xsec}&xsec_source=pc_user"
             notes.append({
                 "note_id": note_id,
-                "title": item.get("display_title", ""),
+                "title": item.get("display_title", "") or item.get("title", ""),
                 "type": item.get("type", ""),
-                "cover": cover.get("url", "") or cover.get("url_pre", "")
-                or cover.get("url_default", "") or "",
+                "cover": cover_url,
+                "cover_url": cover_url,
+                "note_url": url,
+                "url": url,
+                "liked_count": _parse_count(interact.get("liked_count", 0)),
+                "collected_count": _parse_count(interact.get("collected_count", 0)),
+                "comment_count": _parse_count(interact.get("comment_count", 0)),
                 "likes": _parse_count(interact.get("liked_count", 0)),
                 "xsec_token": xsec,
-                "url": url,
             })
         return {
             "notes": notes,

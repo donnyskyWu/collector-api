@@ -10,16 +10,21 @@ logger = logging.getLogger("collector.patrol")
 class PatrolEngine:
     """单机异步保活巡检引擎
 
-    P1-7: 改为 asyncio.gather 并发 + Semaphore 限流,
-    100 账号场景下能在 interval 内完成所有保活
+    职责：
+      1. 定期对所有账号执行 keepalive 探活
+      2. 探活失败 → 标记 relogin_needed
+      3. 自动清理超过 7 天未存活的 relogin_needed 账号
+      4. 支持并发限流
     """
+
+    # relogin_needed 超过此天数未存活则自动删除
+    AUTO_CLEANUP_DAYS = 7
 
     def __init__(self, interval_seconds: int = 300, max_concurrent: int = 10):
         self._interval = interval_seconds
         self._strategies: dict[str, KeepAliveStrategy] = {}
         self._task: asyncio.Task | None = None
         self._running = False
-        # P1-7: 同一时刻最多 N 个账号并发保活,避免线程池被 Playwright 占满
         self._sem = asyncio.Semaphore(max_concurrent)
 
     def register_strategy(self, strategy: KeepAliveStrategy):
@@ -43,7 +48,7 @@ class PatrolEngine:
         logger.info("保活巡检引擎已停止")
 
     async def _loop(self):
-        await asyncio.sleep(30)  # 启动后先等30秒
+        await asyncio.sleep(30)
         while self._running:
             try:
                 await self._tick()
@@ -54,7 +59,7 @@ class PatrolEngine:
             await asyncio.sleep(self._interval)
 
     async def _keepalive_one(self, rec: dict) -> bool:
-        """单账号保活 (供 gather 调度,Semaphore 限流)"""
+        """单账号保活"""
         async with self._sem:
             aid = rec["account_id"]
             platform = rec["platform"]
@@ -63,7 +68,6 @@ class PatrolEngine:
                 return False
             registry = get_registry()
             try:
-                # P1-7: 改用 get_credential (走解密)
                 credential = registry.get_credential(aid) or {}
                 ok = await asyncio.to_thread(strategy.keepalive, aid, credential)
                 if ok:
@@ -72,7 +76,6 @@ class PatrolEngine:
                         registry.mark_active(aid)
                         logger.info("账号 %s 保活成功, 状态恢复为 active", aid)
                     return True
-                # 失败: 尝试 relogin
                 if strategy.is_relogin_allowed():
                     new_cred = await asyncio.to_thread(strategy.relogin, aid)
                     if new_cred:
@@ -85,8 +88,42 @@ class PatrolEngine:
                 logger.warning("账号 %s 保活异常", aid)
                 return False
 
+    async def _cleanup_stale_accounts(self):
+        """自动清理超过 AUTO_CLEANUP_DAYS 未存活的 relogin_needed 账号"""
+        registry = get_registry()
+        from datetime import datetime, timezone
+        import time as _time
+        now = datetime.now(timezone.utc)
+        count = 0
+        for rec in registry.list_all():
+            if rec.get("status") not in ("relogin_needed", "cookie_expired"):
+                continue
+            last_alive = rec.get("last_alive", "")
+            if not last_alive:
+                created = rec.get("created_at", "")
+                if created:
+                    try:
+                        dt = datetime.strptime(created, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                        if (now - dt).days >= self.AUTO_CLEANUP_DAYS:
+                            registry.delete(rec["account_id"])
+                            count += 1
+                            logger.info("自动清理过期账号 %s(%s), 创建于 %s", rec["account_id"], rec["platform"], created)
+                    except: pass
+                continue
+            try:
+                dt = datetime.strptime(last_alive, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                if (now - dt).days >= self.AUTO_CLEANUP_DAYS:
+                    registry.delete(rec["account_id"])
+                    count += 1
+                    logger.info("自动清理过期账号 %s(%s), 最后存活 %s", rec["account_id"], rec["platform"], last_alive)
+            except: pass
+        if count:
+            logger.info("本次清理 %d 个过期账号", count)
+
     async def _tick(self):
         registry = get_registry()
+        # 先清理过期账号
+        await self._cleanup_stale_accounts()
         active_accounts = registry.list_all()
         if not active_accounts:
             return

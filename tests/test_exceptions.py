@@ -10,6 +10,7 @@ def test_api_error_preserves_code_and_message():
     exc = ApiError(code=40003, message="无权限")
     assert exc.code == 40003
     assert exc.message == "无权限"
+    assert str(exc) == "无权限"
     assert exc.http_status == 403
 
 

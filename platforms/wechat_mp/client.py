@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from .scraper import (  # type: ignore[attr-defined]
+    get_cached_account_identity,
+    normalize_text,
     read_session,
+    remember_account_identity,
     safe_text,
     wechat_public_request,
 )
@@ -132,10 +135,7 @@ def _safe_request(
             if "freq control" in err_msg:
                 if account_name:
                     _rate_limiter.mark_cooldown(account_name, wait_seconds=300)
-                if attempt + 1 < retries:
-                    _rate_limiter.wait_on_error(attempt)
-                    continue
-                raise RuntimeError(f"频控，请等待 5 分钟后重试")
+                raise RuntimeError("频控，请等待 5 分钟后重试") from exc
             raise  # 非频控错误直接抛出
 
     raise RuntimeError("重试耗尽")
@@ -151,6 +151,21 @@ def search_account(
         session = get_session_or_raise()
     token = session["token"]
     cookie = session["cookie"]
+
+    if begin == 0:
+        cached = get_cached_account_identity(keyword)
+        if cached and safe_text(cached.get("fakeid")):
+            return {
+                "total": 1,
+                "list": [{
+                    "fakeid": safe_text(cached.get("fakeid")),
+                    "nickname": safe_text(cached.get("nickname"), keyword),
+                    "alias": safe_text(cached.get("alias")),
+                    "round_head_img": "",
+                    "service_type": 0,
+                }],
+                "cache_hit": True,
+            }
 
     payload = _safe_request(
         "/cgi-bin/searchbiz",
@@ -180,7 +195,22 @@ def search_account(
             "service_type": int(item.get("service_type", 0) or 0),
         })
 
-    return {"total": total, "list": result_list}
+    query_key = normalize_text(keyword)
+    for item in result_list:
+        if query_key in {
+            normalize_text(item.get("nickname", "")),
+            normalize_text(item.get("alias", "")),
+        }:
+            remember_account_identity(
+                keyword,
+                {
+                    **item,
+                    "match_type": "exact",
+                },
+            )
+            break
+
+    return {"total": total, "list": result_list, "cache_hit": False}
 
 
 def get_articles_list(
@@ -201,7 +231,12 @@ def get_articles_list(
         "token": token, "lang": "zh_CN", "f": "json",
         "ajax": "1", "type": "9", "fakeid": fakeid,
     }
-    payload = _safe_request("/cgi-bin/appmsg", params, cookie)
+    payload = _safe_request(
+        "/cgi-bin/appmsg",
+        params,
+        cookie,
+        account_name=f"fakeid:{fakeid}",
+    )
 
     total = int(payload.get("app_msg_cnt", 0) or 0)
     raw_list = payload.get("app_msg_list", [])
@@ -295,6 +330,11 @@ def get_publish_list(
                 continue
             update_time = int(msg.get("update_time", 0) or 0)
             sent_time = int(publish_info.get("sent_info", {}).get("time", 0) or 0)
+            appmsgid = str(msg.get("appmsgid", "") or "")
+            itemidx = int(msg.get("itemidx", 1) or 1)
+            aid = safe_text(msg.get("aid"))
+            if not aid and appmsgid:
+                aid = f"{appmsgid}_{itemidx}"
             articles.append({
                 "title": safe_text(msg.get("title")),
                 "link": safe_text(msg.get("link")),
@@ -306,8 +346,11 @@ def get_publish_list(
                 "is_original": int(msg.get("copyright_type", 0) or 0) == 1,
                 "is_deleted": bool(msg.get("is_deleted", False)),
                 "album_title": safe_text(msg.get("appmsg_album_infos", [{}])[0].get("title", "") if msg.get("appmsg_album_infos") else ""),
-                "appmsgid": msg.get("appmsgid", ""),
-                "itemidx": msg.get("itemidx", 1),
+                "appmsgid": appmsgid,
+                "itemidx": itemidx,
+                "aid": aid,
+                "article_id": aid,
+                "msgid": aid,
             })
 
     return {

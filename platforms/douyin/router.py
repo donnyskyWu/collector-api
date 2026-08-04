@@ -6,7 +6,7 @@ import time as time_module
 from typing import Any
 import json
 
-from fastapi import APIRouter, Query, Body
+from fastapi import APIRouter, Header, Query, Body
 
 from app.models.common import ApiResponse, CursorPage, OffsetPage, ok
 from app.core.exceptions import ParamError, RestrictedError, UpstreamError, AuthError, NotFoundError
@@ -48,16 +48,50 @@ def _resolve_account(account_id: str) -> dict:
     return info
 
 
+def _looks_like_sec_uid(value: str) -> bool:
+    """抖音 sec_uid 通常为 MS4wLjABAAAA 前缀的长字符串，区别于短 numeric unique_id。"""
+    v = (value or "").strip()
+    return len(v) >= 32 and v.startswith("MS4wLjAB")
+
+
+def _persist_sec_uid(account_id: str, identity: dict, sec_uid: str) -> str:
+    if not sec_uid:
+        return ""
+    identity = dict(identity or {})
+    identity["sec_uid"] = sec_uid
+    get_registry().update_identity(account_id, identity)
+    return sec_uid
+
+
+def _fetch_sec_uid_from_self_profile(account_id: str, identity: dict) -> str:
+    """通过 profile/self API 获取当前 Cookie 对应账号的 sec_uid（不依赖 HTML 渲染）。"""
+    from .endpoints import USER_PROFILE_SELF
+    try:
+        data = douyin_request(account_id, USER_PROFILE_SELF, {})
+        user = data.get("user", {})
+        sec_uid = user.get("sec_uid", "")
+        return _persist_sec_uid(account_id, identity, sec_uid)
+    except Exception:
+        logger.debug("账号 %s profile/self 获取 sec_uid 失败", account_id, exc_info=True)
+        return ""
+
+
 def _get_sec_uid(account_id: str, info: dict) -> str:
-    """获取sec_uid——优先从注册表, 否则请求抖音首页提取"""
+    """获取 sec_uid：注册表 identity → profile/self API → 首页 HTML 兜底。"""
     import json
     registry = get_registry()
     identity = json.loads(info.get("identity", "{}"))
-    sec_uid = identity.get("sec_uid", "")
+    sec_uid = (identity.get("sec_uid") or "").strip()
     if sec_uid:
         return sec_uid
-    # 尝试从首页提取
-    # P2-10: credential 走 decrypt (跟 get_credential 一致)
+    # OA 等上游可能写入 external_account_id（运营粘贴 sec_uid 到平台账号 ID）
+    ext = (identity.get("external_account_id") or "").strip()
+    if _looks_like_sec_uid(ext):
+        return _persist_sec_uid(account_id, identity, ext)
+    sec_uid = _fetch_sec_uid_from_self_profile(account_id, identity)
+    if sec_uid:
+        return sec_uid
+    # 首页 HTML 提取（抖音已 JS 渲染，通常不可用，保留作最后兜底）
     from app.core.crypto import decrypt_credential
     try:
         cred = decrypt_credential(info.get("credential", "{}"))
@@ -78,13 +112,9 @@ def _get_sec_uid(account_id: str, info: dict) -> str:
     }
     try:
         resp = rq.get(DOUYIN_DOMAIN, headers=headers, timeout=10)
-        # P2-10: 修复正则转义错误 (原来 \\\" 不会匹配 JSON 中的 ")
         match = re.search(r'secUid":"([-\w]+)"', resp.text)
         if match:
-            sec_uid = match.group(1)
-            identity["sec_uid"] = sec_uid
-            registry.update_identity(account_id, identity)
-            return sec_uid
+            return _persist_sec_uid(account_id, identity, match.group(1))
     except Exception:
         pass
     return ""
@@ -126,30 +156,28 @@ async def login_with_cookie(req: CookieLoginRequest):
     registry = get_registry()
     identity = {"sec_uid": ""}
     account_id = registry.create("douyin", {"cookie": cookie}, identity=identity, nickname=req.nickname or "")
-    # 尝试获取用户信息
+    nickname = req.nickname or ""
+    sec_uid = ""
     try:
         info = registry.get(account_id)
         sec_uid = _get_sec_uid(account_id, info)
-        nickname = req.nickname or ""
-        # 用现有接口获取 profile 信息
         from .client import request
-        if sec_uid:
-            data = request(account_id, USER_PROFILE, {"sec_user_id": sec_uid})
-        else:
-            data = request(account_id, USER_PROFILE, {"sec_user_id": account_id[:20]})
+        from .endpoints import USER_PROFILE_SELF
+        data = request(account_id, USER_PROFILE_SELF, {})
         user = data.get("user", {})
         nickname = user.get("nickname", nickname)
-        # 更新 identity
-        import json
-        identity = {"sec_uid": sec_uid or user.get("sec_uid", "")}
+        sec_uid = sec_uid or user.get("sec_uid", "")
+        if sec_uid:
+            registry.update_identity(account_id, {"sec_uid": sec_uid})
         registry.update_credential(account_id, {"cookie": cookie})
     except Exception:
         logger.warning("账号 %s 首次登录获取资料失败", account_id)
-        nickname = req.nickname or account_id[:12]
+        nickname = nickname or account_id[:12]
 
     return ok(data={
         "account_id": account_id,
         "nickname": nickname,
+        "sec_uid": sec_uid,
         "status": "active",
     })
 
@@ -301,6 +329,11 @@ async def video_list(
             cover_url=(video.get("cover", {}) or {}).get("url_list", [""])[0],
             duration=video.get("duration", 0),
             item_id=str(aweme.get("aweme_id", "")),
+            play_count=stat.get("play_count", 0),
+            like_count=stat.get("digg_count", 0),
+            share_count=stat.get("share_count", 0),
+            comment_count=stat.get("comment_count", 0),
+            collect_count=stat.get("collect_count", 0),
         ))
     return ok(data={
         "total": len(items),
@@ -323,27 +356,18 @@ async def video_stats(
     """采集单条短视频的播放/点赞/转发等数据 (文档 2.3.4)"""
     if not video_url and not item_id:
         raise ParamError("video_url 或 item_id 至少提供一个")
-    info = _resolve_account(account_id)
-    sec_uid = _get_sec_uid(account_id, info)
-    if not sec_uid:
-        raise ParamError("无法获取 sec_uid")
-    try:
-        data = douyin_request(account_id, USER_POST, {
-            "sec_user_id": sec_uid,
-            "max_cursor": 0,
-            "count": 50,
-        })
-    except RuntimeError as e:
-        raise UpstreamError(str(e))
-    aweme_list = data.get("aweme_list", [])
+    _resolve_account(account_id)
     aweme_id = item_id
     if video_url and not aweme_id:
         aweme_id = video_url.rstrip("/").split("/")[-1]
-    match = None
-    for aweme in aweme_list:
-        if str(aweme.get("aweme_id", "")) == aweme_id:
-            match = aweme
-            break
+    if not aweme_id:
+        raise ParamError("无法解析视频 ID")
+    try:
+        from .endpoints import POST_DETAIL
+        data = douyin_request(account_id, POST_DETAIL, {"aweme_id": aweme_id})
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+    match = data.get("aweme_detail") or {}
     if not match:
         raise NotFoundError("未找到该视频")
     stat = match.get("statistics", {})
@@ -519,6 +543,136 @@ async def user_following(account_id: str, offset: int = 0, count: int = 20):
 
 
 # ═══════════════════════════════════════════════════════
+# 外部: user-profile / user-videos / search (竞品)
+# ═══════════════════════════════════════════════════════
+
+@external_router.get("/user-profile")
+async def ext_user_profile(
+    sec_uid: str = Query(..., description="抖音 sec_uid（MS4wLjAB...）"),
+):
+    """获取外部竞品抖音账号资料"""
+    from .external_api import get_user_profile as _profile, resolve_sec_uid
+    try:
+        uid = resolve_sec_uid(sec_uid)
+        return ok(data=_profile(uid))
+    except ValueError as e:
+        raise ParamError(str(e))
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@external_router.get("/user-videos")
+async def ext_user_videos(
+    sec_uid: str = Query(..., description="抖音 sec_uid"),
+    cursor: str = Query("0", description="分页游标"),
+    page_size: int = Query(20, ge=1, le=50),
+):
+    """获取外部竞品抖音账号作品列表"""
+    from .external_api import get_user_videos as _videos, resolve_sec_uid
+    try:
+        uid = resolve_sec_uid(sec_uid)
+        return ok(data=_videos(uid, cursor=cursor, page_size=page_size))
+    except ValueError as e:
+        raise ParamError(str(e))
+    except RuntimeError as e:
+        raise UpstreamError(str(e))
+
+
+@external_router.get("/search-video")
+async def ext_search_video(
+    keyword: str = Query(..., description="搜索关键词"),
+    cursor: str = Query("0", description="分页游标"),
+    page_size: int = Query(10, ge=1, le=20),
+    account_id: str = Query("", description="可选：使用账号池中的登录态"),
+):
+    """关键词搜索抖音视频（账号池 + Playwright 签名引擎）"""
+    from .search_service import get_search_service
+    try:
+        offset = int(cursor) if str(cursor).strip() else 0
+    except ValueError:
+        offset = 0
+    page_size = min(max(page_size, 1), 20)
+    result = await get_search_service().run(keyword, offset, page_size, preferred_id=account_id)
+    if result.get("code") != 0:
+        raise UpstreamError(result.get("message", "抖音搜索失败"))
+    return ok(data=result["data"])
+
+
+@external_router.get("/search-user")
+async def ext_search_user(
+    keyword: str = Query(..., description="搜索关键词"),
+    cursor: str = Query("0", description="分页游标"),
+    page_size: int = Query(10, ge=1, le=20),
+    account_id: str = Query("", description="可选：使用账号池中的登录态"),
+):
+    """关键词搜索抖音账号（账号池）"""
+    from .search_service import get_search_service
+    try:
+        offset = int(cursor) if str(cursor).strip() else 0
+    except ValueError:
+        offset = 0
+    page_size = min(max(page_size, 1), 20)
+    result = await get_search_service().run_search_user(keyword, offset, page_size, preferred_id=account_id)
+    if result.get("code") != 0:
+        raise UpstreamError(result.get("message", "抖音搜索失败"))
+    return ok(data=result["data"])
+
+
+# ═══════════════════════════════════════════════════════
+# douyin_front Cookie 导入
+# ═══════════════════════════════════════════════════════
+
+@internal_router.post("/login/cookie-front",
+    summary="导入 Cookie 登录抖音前台（搜索用）",
+    description="从浏览器 F12 → Application → Cookies → www.douyin.com 完整复制 Cookie 后导入。"
+                "导入后自动探活。")
+async def login_cookie_front(cookie: str = Header(..., alias="X-Douyin-Cookie")):
+    """导入抖音前台（www.douyin.com）Cookie，用于搜索 API"""
+    required = ["sessionid", "sid_tt"]
+    missing = [k for k in required if k not in cookie]
+    if missing:
+        raise ParamError(
+            f"Cookie 缺少必填字段: {', '.join(missing)}。"
+            f"请在浏览器 F12 → Application → Cookies → www.douyin.com 完整复制后重试。"
+        )
+
+    reg = get_registry()
+    account_id = reg.create("douyin_front", {"cookie": cookie}, nickname="抖音搜索")
+
+    try:
+        from curl_cffi import requests as curlf
+        s = curlf.Session()
+        for item in cookie.split(";"):
+            item = item.strip()
+            if "=" in item:
+                k, v = item.split("=", 1)
+                try: s.cookies.set(k.strip(), v.strip(), domain=".douyin.com")
+                except: pass
+        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+        r = s.get("https://www.douyin.com/aweme/v1/web/user/profile/self/",
+                 params={"device_platform": "webapp", "aid": "6383"},
+                 headers={"User-Agent": ua, "Referer": "https://www.douyin.com/"},
+                 impersonate="chrome131", timeout=10)
+        data = r.json()
+        user = data.get("user") or {}
+        if data.get("status_code") == 0 and user.get("nickname"):
+            reg.mark_active(account_id)
+            return ok(data={
+                "account_id": account_id,
+                "nickname": user["nickname"],
+                "message": "抖音搜索 Cookie 导入成功",
+            })
+    except Exception:
+        pass
+
+    reg.mark_relogin_needed(account_id)
+    return ok(data={
+        "account_id": account_id,
+        "message": "Cookie 已入库但探活失败，请确认 Cookie 未过期。",
+    })
+
+
+# ═══════════════════════════════════════════════════════
 # 外部: parse-video (文档 3.2.1)
 # ═══════════════════════════════════════════════════════
 
@@ -536,22 +690,23 @@ async def parse_video(
     if not aweme_id:
         raise ParamError("无法从URL解析视频ID")
     try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36"
-            ),
-            "Referer": "https://www.douyin.com/",
-        }
-        import requests as rq
         from .endpoints import POST_DETAIL
         from .abogus import sign_params
-        ua = headers["User-Agent"]
+        from .external_api import DEFAULT_UA, _get_cookie
+        from .http_transport import http_get_json
+        ua = DEFAULT_UA
         params = {"aweme_id": aweme_id, "aid": "6383", "device_platform": "webapp"}
         a_bogus = sign_params(params, ua)
         params["a_bogus"] = a_bogus
-        resp = rq.get(POST_DETAIL, params=params, headers=headers, timeout=15)
-        data = resp.json()
+        headers = {
+            "User-Agent": ua,
+            "Referer": "https://www.douyin.com/",
+            "Accept": "application/json, text/plain, */*",
+        }
+        cookie = _get_cookie()
+        if cookie:
+            headers["Cookie"] = cookie
+        data = http_get_json(POST_DETAIL, params=params, headers=headers, timeout=15)
         aweme = data.get("aweme_detail") or {}
         if not aweme:
             raise ParamError("未找到该视频，可能视频不存在或已删除")
@@ -594,21 +749,19 @@ async def video_download(
     if not aweme_id:
         raise ParamError("无法从URL解析视频ID")
     try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36"
-            ),
-        }
-        import requests as rq
         from .endpoints import POST_DETAIL
         from .abogus import sign_params
-        ua = headers["User-Agent"]
+        from .external_api import DEFAULT_UA, _get_cookie
+        from .http_transport import http_get_json
+        ua = DEFAULT_UA
         params = {"aweme_id": aweme_id, "aid": "6383", "device_platform": "webapp"}
         a_bogus = sign_params(params, ua)
         params["a_bogus"] = a_bogus
-        resp = rq.get(POST_DETAIL, params=params, headers=headers, timeout=15)
-        data = resp.json()
+        headers = {"User-Agent": ua, "Referer": "https://www.douyin.com/"}
+        cookie = _get_cookie()
+        if cookie:
+            headers["Cookie"] = cookie
+        data = http_get_json(POST_DETAIL, params=params, headers=headers, timeout=15)
         aweme = data.get("aweme_detail") or {}
         if not aweme:
             raise ParamError("未找到该视频，可能视频不存在或已删除")

@@ -13,7 +13,6 @@ import asyncio
 import json
 import logging
 import os
-from app.models.common import ok
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -161,6 +160,10 @@ async def _get_or_create_browser(headless: bool = True):
         if p:
             try: await p.stop()
             except: pass
+        if isinstance(e, NotImplementedError):
+            raise RuntimeError(
+                "Playwright 浏览器启动失败：Windows 需 ProactorEventLoop（请通过 app.main 启动 collector）"
+            ) from e
         raise
 
 
@@ -320,7 +323,7 @@ class KuaishouInternalClient:
         user_name = data.get("userName", user_data.get("userName", ""))
         user_id = data.get("userId", user_data.get("userId", 0))
 
-        return ok(data={
+        return {
             "total_followers": fans_cnt,
             "new_followers_today": 0,        # 快手 API 不提供当日新增
             "unfollowed_today": 0,            # 快手 API 不提供当日掉粉
@@ -330,7 +333,7 @@ class KuaishouInternalClient:
             "user_name": user_name,
             "user_id": str(user_id),
             "stat_date": datetime.now().strftime("%Y-%m-%d"),
-        })
+        }
 
     # ── 2. 粉丝列表 ──────────────────────────────────
     # 对齐文档 2.3.2 获取抖音粉丝列表
@@ -348,12 +351,12 @@ class KuaishouInternalClient:
 
         fans_data = fans.get("data") if fans and fans.get("result") == 1 else {}
 
-        return ok(data={
+        return {
             "total": 0,
             "cursor": "",
             "followers": [],
             "fans_property": fans_data,
-        })
+        }
 
     # ── 3. 作品列表 ──────────────────────────────────
     # 对齐文档 2.3.3 获取抖音短视频列表
@@ -366,8 +369,12 @@ class KuaishouInternalClient:
         """
         await self._load_page("/article/manage/video")
 
-        # 作品管理页的正确 API
-        photo_list = self._find_response("works/v2/video/pc/photo/list")
+        # 作品管理页 API（含 /home/ 路径变体）
+        photo_list = (
+            self._find_response("works/v2/video/pc/home/photo/list")
+            or self._find_response("works/v2/video/pc/photo/list")
+            or self._find_response("photo/list")
+        )
 
         items = []
         total = 0
@@ -395,11 +402,11 @@ class KuaishouInternalClient:
                 "publish_status": item.get("publishStatus"),
             })
 
-        return ok(data={
+        return {
             "total": total,
             "cursor": cursor or "",
             "videos": videos,
-        })
+        }
 
     # ── 4. 作品详细数据 ──────────────────────────────
     # 对齐文档 2.3.4 获取抖音短视频详细数据
@@ -413,7 +420,11 @@ class KuaishouInternalClient:
         await self._load_page("/article/manage/video")
 
         # 从作品管理页的 API 响应中找目标作品
-        photo_list = self._find_response("works/v2/video/pc/photo/list")
+        photo_list = (
+            self._find_response("works/v2/video/pc/home/photo/list")
+            or self._find_response("works/v2/video/pc/photo/list")
+            or self._find_response("photo/list")
+        )
         target = None
         items = []
 
@@ -430,7 +441,7 @@ class KuaishouInternalClient:
             target = items[0]
 
         if not target:
-            return ok(data={
+            return {
                 "video_id": photo_id or "",
                 "title": "",
                 "play_count": 0,
@@ -439,9 +450,9 @@ class KuaishouInternalClient:
                 "comment_count": 0,
                 "collect_count": 0,
                 "stat_date": datetime.now().strftime("%Y-%m-%d"),
-            })
+            }
 
-        return ok(data={
+        return {
             "video_id": target.get("workId", ""),
             "title": target.get("title", ""),
             "play_count": self._num(target.get("playCount", 0)),
@@ -455,7 +466,7 @@ class KuaishouInternalClient:
             "duration": target.get("durationSecond", 0),
             "publish_time": self._ts_to_str(target.get("uploadTime", 0)),
             "publish_status": target.get("publishStatus"),
-        })
+        }
 
     # ── 辅助方法 ─────────────────────────────────────
 

@@ -552,6 +552,8 @@ def classify_failure(error_text: str) -> str:
         return "empty_content"
     if "验证页" in text or "完成验证后即可继续访问" in text or "去验证" in text:
         return "blocked_page"
+    if "暂时无法查看" in text or "内容已被删除" in text or "文章不存在" in text:
+        return "article_unavailable"
     if "图片" in text:
         return "image_error"
     if "http " in text or "抓取失败" in text or "url" in text:
@@ -1201,8 +1203,13 @@ def validate_session(
         resp.raise_for_status()
         final_url = str(resp.url)
         body = resp.text
-    except Exception:
-        return {"valid": False, "expired": True, "message": "本地登录态已失效，请重新扫码登录。"}
+    except Exception as exc:
+        return {
+            "valid": False,
+            "expired": False,
+            "probe_failed": True,
+            "message": f"暂时无法连接微信后台，不能据此判断登录态失效：{exc}",
+        }
 
     if "acctclose" in final_url or "login" in final_url or "scan" in final_url or "token=" not in final_url:
         return {"valid": False, "expired": True, "message": "本地登录态已失效，请重新扫码登录。"}
@@ -1402,6 +1409,7 @@ def discover_articles_by_account_authenticated(
     known_url_set = {normalize_article_url(url) for url in (known_urls or set()) if safe_text(url)}
     encountered_known_url = ""
     refreshed_identity = False
+    limit_reached = False
     begin = 0
     while True:
         fakeid = safe_text(selected_account.get("fakeid"))
@@ -1466,7 +1474,12 @@ def discover_articles_by_account_authenticated(
                     "match_type": "authenticated",
                 }
             )
+            if limit is not None and len(results) >= max(int(limit), 0):
+                limit_reached = True
+                break
         if encountered_known_url:
+            break
+        if limit_reached:
             break
         begin += len(article_items)
         if len(article_items) < 5:
@@ -1486,7 +1499,11 @@ def discover_articles_by_account_authenticated(
         "results": results,
         "warning": warning,
         "known_hit_url": encountered_known_url,
-        "stop_reason": "known_url_hit" if encountered_known_url else "exhausted",
+        "stop_reason": (
+            "known_url_hit" if encountered_known_url
+            else "limit_reached" if limit_reached
+            else "exhausted"
+        ),
         "discovery_source": "authenticated",
         "identity_source": safe_text(selected_account.get("identity_source"), "searchbiz"),
     }
@@ -1862,6 +1879,8 @@ def collect_single_article(
         if article_has_content(article) and not article_has_unwanted_markers(article):
             return {"url": url, "ok": True, "article": article, "error": ""}
 
+        if "该内容暂时无法查看" in html or "内容已被删除" in html:
+            raise RuntimeError("文章不可访问：该内容暂时无法查看或已被删除。")
         if _is_verify_page(html):
             raise RuntimeError(
                 "文章被微信风控拦截（CAPTCHA 验证页）。解决策略："

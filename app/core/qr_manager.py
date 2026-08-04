@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -44,6 +46,7 @@ class QrLoginSession:
 
     # api 模式
     _api_key: str = ""
+    _api_state: dict = field(default_factory=dict)  # 多步 API 中间状态
     _poll_url: str = ""
     _http_client: httpx.AsyncClient | None = field(default=None, repr=False)
     _api_cookies: dict = field(default_factory=dict)
@@ -114,7 +117,18 @@ class QrLoginManager:
         try:
             async with self._start_semaphore:
                 if strategy.mode == "api":
-                    new_session = await self._create_api_session(strategy)
+                    try:
+                        new_session = await self._create_api_session(strategy)
+                    except Exception as api_err:
+                        logger.warning("API QR 模式失败 %s: %s, 尝试浏览器降级", platform, api_err)
+                        if strategy.login_url:
+                            # 降级时使用 browser 策略副本，确保 poll 调用 _check_browser_login
+                            import copy
+                            browser_strat = copy.copy(strategy)
+                            browser_strat.mode = "browser"
+                            new_session = await self._create_browser_session(browser_strat)
+                        else:
+                            raise
                 else:
                     new_session = await self._create_browser_session(strategy)
             # 复用占位的 id 与 created_at (保持 TTL 计算一致)
@@ -182,9 +196,13 @@ class QrLoginManager:
                        else self._check_browser_login)
             status, result = await checker(session)
         except Exception as exc:
-            # 异常：仅记日志，不吞掉。返回 expired 让客户端重试
-            logger.warning("QR poll error session=%s: %s", session_id[:8], type(exc).__name__)
-            return {"status": "pending", "message": f"检查登录状态时异常: {type(exc).__name__}"}
+            # 异常：记完整日志，超时返回 pending（可能只是没扫码），其他返回 expired
+            logger.warning("QR poll error session=%s: %s: %s",
+                          session_id[:8], type(exc).__name__, exc)
+            err_name = type(exc).__name__
+            if "Timeout" in err_name or "timeout" in err_name:
+                return {"status": "pending", "message": "等待扫码中", "code": "POLL_RETRY"}
+            return {"status": "expired", "message": f"检查登录状态异常: {err_name}: {exc}", "code": "POLL_ERROR"}
 
         if status == "confirmed":
             # 重新校验 session 仍在 dict 中（防止 cancel 销毁后还写状态）
@@ -286,10 +304,11 @@ class QrLoginManager:
             for sid in list(self._sessions):
                 await self._destroy_session(self._sessions.pop(sid))
         if self._playwright:
-            try: await self._playwright.stop()
-            except Exception: pass
+            from app.core.playwright_pool import release
             self._playwright = None
             self._pw_ready = False
+            try: await release()
+            except Exception: pass
         logger.info("QR 管理器已停止")
 
     # ═══════════════════════════════════════════════════════
@@ -297,36 +316,228 @@ class QrLoginManager:
     # ═══════════════════════════════════════════════════════
 
     async def _create_api_session(self, strat: QrLoginStrategy) -> QrLoginSession:
-        headers = {
+        base_headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3) AppleWebKit/537.36",
-            "Referer": "https://www.bilibili.com/",
-            "Origin": "https://www.bilibili.com",
         }
-        client = httpx.AsyncClient(timeout=15, follow_redirects=True, headers=headers)
+        if strat.platform in ("kuaishou", "kuaishou_front"):
+            base_headers["Referer"] = "https://www.kuaishou.com/"
+        elif strat.platform == "bilibili":
+            base_headers["Referer"] = "https://www.bilibili.com/"
+            base_headers["Origin"] = "https://www.bilibili.com"
+        client = httpx.AsyncClient(timeout=15, follow_redirects=True, headers=base_headers,
+            transport=httpx.AsyncHTTPTransport(retries=1))
+
         try:
-            resp = await client.get(strat.api_generate_url, params=strat.api_generate_params)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("code") != 0:
-                raise RuntimeError(f"B站 API 返回错误: {data.get('message', data)}")
+            qr_base64, api_key = "", ""
+            qr_method = "api_generated"
+            api_state: dict = {}
 
-            body = data.get("data", data)
-            qr_url = body[strat.api_qrcode_field]
-            api_key = body[strat.api_key_field]
+            if strat.platform in ("douyin", "douyin_front"):
+                # 抖音 API: get_qrcode + check_qrconnect
+                params = dict(strat.api_params or {})
+                qr_resp = await client.get(strat.api_generate_url, params=params)
+                qr_resp.raise_for_status()
+                qr_data = qr_resp.json().get("data", {})
+                if qr_data.get("error_code") != 0 and qr_data.get("error_code") is not None:
+                    raise RuntimeError(f"抖音 QR 生成失败: {qr_data}")
+                qr_b64 = qr_data.get("qrcode", "")
+                if not qr_b64:
+                    raise RuntimeError("抖音 QR 未返回 qrcode")
+                qr_base64 = qr_b64
+                qr_method = "douyin_api_png"
+                api_key = qr_data.get("token", "")
+                api_state["frontier_params"] = qr_data.get("frontier_params", {})
+                logger.info("抖音 QR 生成成功 token=%s", api_key[:16] if api_key else "N/A")
 
-            # 用 qrcode 库生成二维码图片
-            import qrcode as qrlib
-            img = qrlib.make(qr_url)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            qr_base64 = base64.b64encode(buf.getvalue()).decode()
+            if strat.platform in ("kuaishou", "kuaishou_front"):
+                # 快手 4 步 API: start → scanResult → acceptResult → callback
+                params = strat.api_params or {}
+                start_resp = await client.post(strat.api_generate_url, data=params)
+                start_resp.raise_for_status()
+                start_data = start_resp.json()
+                if start_data.get("result") != 1:
+                    raise RuntimeError(f"快手 QR start 失败: {start_data}")
+                qr_b64 = start_data.get(strat.api_qrcode_field, "")
+                if not qr_b64:
+                    raise RuntimeError("快手 QR start 未返回 imageData")
+                qr_base64 = qr_b64
+                qr_method = "kuaishou_api_png"
+                api_key = start_data.get(strat.api_key_field, "")
+                api_state["qrLoginSignature"] = start_data.get("qrLoginSignature", "")
+                api_state["expireTime"] = start_data.get("expireTime", 0)
+                logger.info("快手 QR 生成成功 token=%s", api_key[:20] if api_key else "N/A")
 
-            session_id = uuid.uuid4().hex
-            return QrLoginSession(
-                session_id=session_id, platform=strat.platform, strategy=strat,
-                qrcode_base64=qr_base64, qr_method="api_generated",
+            elif strat.platform == "xiaohongshu":
+                # 小红书 API: qrcode/create → userinfo(轮询) → qrcode/status(确认)
+                # 需要从现有账号获取真实 a1 Cookie 用于签名
+                from app.core.account.registry import get_registry
+                from platforms.xiaohongshu.signature import signature_generator
+                xhs_accts = get_registry().list_by_platform("xiaohongshu")
+                xhs_cookie = ""
+                xhs_a1 = ""
+                for acct in xhs_accts:
+                    if acct.get("status") == "active":
+                        cred = get_registry().get_credential(acct["account_id"]) or {}
+                        xhs_cookie = cred.get("cookie", "") or cred.get("cookie_str", "")
+                        if xhs_cookie:
+                            for part in xhs_cookie.replace("; ", ";").split(";"):
+                                if part.strip().startswith("a1="):
+                                    xhs_a1 = part.strip()[3:]
+                                    break
+                        if xhs_a1:
+                            break
+                if not xhs_a1:
+                    raise RuntimeError("小红书 API 模式需要已登录的账号 Cookie（含 a1）")
+
+                body_str = '{"qr_type":1}'
+                sig_h = await signature_generator.generate_headers(
+                    "/api/sns/web/v1/login/qrcode/create", body_str, xhs_a1, "POST")
+                if not sig_h:
+                    raise RuntimeError("小红书签名生成失败")
+                sig_h["Cookie"] = xhs_cookie if xhs_cookie else f"a1={xhs_a1}"
+                create_resp = await client.post(
+                    "https://edith.xiaohongshu.com/api/sns/web/v1/login/qrcode/create",
+                    json={"qr_type": 1}, headers=sig_h)
+                create_resp.raise_for_status()
+                create_data = create_resp.json()
+                if not create_data.get("success"):
+                    raise RuntimeError(f"小红书 QR 创建失败: {create_data}")
+                qr_url = create_data["data"]["url"]
+                api_key = create_data["data"]["qr_id"]
+                api_state["xhs_code"] = create_data["data"]["code"]
+                api_state["xhs_a1"] = xhs_a1  # 保存 a1 给 poll 使用
+                import qrcode as qrlib
+                img = qrlib.make(qr_url)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                qr_base64 = base64.b64encode(buf.getvalue()).decode()
+                qr_method = "xiaohongshu_api_qr"
+                logger.info("小红书 QR 生成成功 id=%s", api_key[:16])
+
+            elif strat.platform == "wechat_mp":
+                # 微信公众号 5 步 API: GET / → startlogin → getqrcode → ask(轮询) → login
+                ua = (strat.api_params or {}).get("ua",
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15")
+                # Step 1: GET / (捕获 cookie)
+                resp0 = await client.get("https://mp.weixin.qq.com/")
+                # 手动跟随 302
+                redirect_count = 0
+                while resp0.status_code in (301, 302, 307, 308) and redirect_count < 5:
+                    loc = resp0.headers.get("location", "")
+                    resp0 = await client.get(loc if loc.startswith("http") else f"https://mp.weixin.qq.com{loc}")
+                    redirect_count += 1
+                # Step 2: 生成随机参数
+                import random
+                ts = str(int(time.time() * 1000))
+                sessionid = ts + str(random.randint(100, 999))
+                fingerprint = "0dffffa455b5a08f7a5d12448ec05c78"
+                # Step 3: startlogin → 获取 uuid
+                headers = {"User-Agent": ua, "Referer": "https://mp.weixin.qq.com/",
+                          "Content-Type": "application/x-www-form-urlencoded"}
+                body = (f"userlang=zh_CN&redirect_url=&login_type=3&sessionid={sessionid}"
+                       f"&fingerprint={fingerprint}&token=&lang=zh_CN&f=json&ajax=1")
+                resp1 = await client.post(
+                    "https://mp.weixin.qq.com/cgi-bin/bizlogin?action=startlogin",
+                    data=body, headers=headers)
+                resp1.raise_for_status()
+                wx_uuid = resp1.json().get("uuid", "")
+                if not wx_uuid:
+                    raise RuntimeError(f"微信 startlogin 失败: {resp1.text}")
+                # Step 4: getqrcode → JPEG 二维码
+                random_val = str(int(time.time() * 1000))
+                resp2 = await client.get(
+                    "https://mp.weixin.qq.com/cgi-bin/scanloginqrcode",
+                    params={"action": "getqrcode", "random": random_val, "login_appid": wx_uuid},
+                    headers={"User-Agent": ua, "Referer": "https://mp.weixin.qq.com/"})
+                resp2.raise_for_status()
+                ct = resp2.headers.get("content-type", "")
+                if "image" not in ct or len(resp2.content) < 100:
+                    raise RuntimeError(f"微信 getqrcode 返回非图片: ct={ct} len={len(resp2.content)}")
+                qr_base64 = base64.b64encode(resp2.content).decode()
+                qr_method = "wechat_mp_api_jpeg"
+                api_key = wx_uuid
+                api_state["fingerprint"] = fingerprint
+                api_state["wx_cookie"] = "; ".join(f"{k}={v}" for k, v in dict(client.cookies).items())
+                logger.info("微信公众号 QR 生成成功 uuid=%s", wx_uuid[:16])
+
+            elif strat.platform == "xiaohongshu_cp":
+                # 小红书创作者平台：POST qr-code → GET qr-code 轮询
+                from platforms.xiaohongshu.signature import signature_generator
+                body = strat.api_params or {}
+                sig_headers = await signature_generator.generate_headers(
+                    "/api/cas/customer/web/qr-code", '{"service":"https://creator.xiaohongshu.com"}', "", "POST")
+                if not sig_headers:
+                    raise RuntimeError("小红书 CP 签名生成失败")
+                create_resp = await client.post(strat.api_generate_url, json=body, headers=sig_headers)
+                create_resp.raise_for_status()
+                create_data = create_resp.json()
+                if not create_data.get("success"):
+                    raise RuntimeError(f"小红书 CP QR 创建失败: {create_data}")
+                qr_url = create_data["data"]["url"]
+                api_key = create_data["data"]["id"]
+                import qrcode as qrlib
+                img = qrlib.make(qr_url)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                qr_base64 = base64.b64encode(buf.getvalue()).decode()
+                qr_method = "xiaohongshu_cp_api_qr"
+                logger.info("小红书创作者 QR 生成成功 id=%s", api_key[:16])
+
+            elif strat.platform == "bilibili":
+                # 标准 API 模式（B站）：GET 获取 qr_url → 本地生成 QR
+                resp = await client.get(strat.api_generate_url, params=strat.api_generate_params)
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("code") != 0:
+                    raise RuntimeError(f"B站 API 返回错误: {data.get('message', data)}")
+                body = data.get("data", data)
+                qr_url = body[strat.api_qrcode_field]
+                api_key = body[strat.api_key_field]
+                import qrcode as qrlib
+                img = qrlib.make(qr_url)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                qr_base64 = base64.b64encode(buf.getvalue()).decode()
+
+            elif strat.platform == "wechat_channels":
+                # 视频号 OAuth API 模式
+                # Step 1: GET OAuth 页面 → 提取 uuid
+                oauth_params = strat.api_params or {}
+                oauth_querystr = "&".join(f"{k}={v}" for k, v in oauth_params.items())
+                oauth_url = f"{strat.api_generate_url}?{oauth_querystr}"
+                resp0 = await client.get(oauth_url)
+                html = resp0.text
+
+                # 从 HTML 中提取 uuid（出现在 /connect/qrcode/{uuid} 引用中）
+                connect_qrs = re.findall(r'/connect/qrcode/([a-zA-Z0-9_\-]+)', html)
+                if not connect_qrs:
+                    raise RuntimeError("视频号 OAuth 页面未找到 uuid")
+                wx_uuid = connect_qrs[0]
+
+                # Step 2: GET /connect/qrcode/{uuid} → JPEG 二维码
+                qr_img_url = f"https://open.weixin.qq.com/connect/qrcode/{wx_uuid}"
+                img_resp = await client.get(qr_img_url)
+                ct = img_resp.headers.get("content-type", "")
+                if "image" not in ct or len(img_resp.content) < 500:
+                    raise RuntimeError(f"视频号 QR 图片获取失败: ct={ct} len={len(img_resp.content)}")
+
+                qr_base64 = base64.b64encode(img_resp.content).decode()
+                qr_method = "wechat_channels_api_jpeg"
+                api_key = wx_uuid
+                api_state = {"last": ""}
+                logger.info("视频号 QR 生成成功 uuid=%s", wx_uuid[:20])
+
+            else:
+                raise RuntimeError(f"API 模式未实现: {strat.platform}")
+
+            session = QrLoginSession(
+                session_id=uuid.uuid4().hex, platform=strat.platform, strategy=strat,
+                qrcode_base64=qr_base64, qr_method=qr_method,
                 _api_key=api_key, _http_client=client,
             )
+            session._api_state = api_state
+            return session
+
         except Exception:
             await client.aclose()
             raise
@@ -337,6 +548,324 @@ class QrLoginManager:
         client = session._http_client
         codes = strat.api_poll_codes
 
+        if strat.platform in ("douyin", "douyin_front"):
+            # 抖音 API: 轮询 check_qrconnect
+            token = session._api_key
+            body = {"need_logo": "false", "token": token, "is_new_login": "1",
+                    "next": "https://www.douyin.com", "need_short_url": "true"}
+            if strat.api_params.get("is_frontier") == "true":
+                body["is_frontier"] = "true"
+            resp = await client.post(strat.api_poll_url, data=body)
+            resp.raise_for_status()
+            data = resp.json().get("data", {})
+            status = data.get("status", "")
+
+            if status == codes.get("confirmed"):
+                # 扫码成功 → 获取 Cookie
+                cookies = {}
+                for c in client.cookies.jar:
+                    if hasattr(c, "domain"):
+                        cookies[c.name] = c.value
+                cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                user_data = data.get("user_data", {})
+                return "confirmed", {
+                    "credential": {"cookie": cookie_str},
+                    "identity": {"nickname": user_data.get("screen_name", ""),
+                                "user_id": str(user_data.get("user_id", ""))},
+                }
+            if data.get("account_flow") == "verify":
+                # MFA 二次验证触发
+                return "expired", {"error": "MFA 二次验证，当前不支持自动处理"}
+            if status == codes.get("expired"):
+                return "expired", {"status": status}
+            return "pending", {}
+
+        if strat.platform == "xiaohongshu":
+            # 小红书 poll: qrcode/userinfo → qrcode/status
+            # 需要同 qrcode/create 一样的 X-S/X-T 签名和 a1 Cookie
+            token = session._api_key
+            code = session._api_state.get("xhs_code", "")
+            xhs_a1 = session._api_state.get("xhs_a1", "")
+            body = json.dumps({"qrId": token, "code": code})
+
+            from platforms.xiaohongshu.signature import signature_generator
+            sig_h = await signature_generator.generate_headers(
+                "/api/qrcode/userinfo", body, xhs_a1, "POST")
+            if sig_h:
+                client.headers.update({k: v for k, v in sig_h.items() if k != "Cookie"})
+                if xhs_a1 and "Cookie" not in client.headers:
+                    client.headers["Cookie"] = f"a1={xhs_a1}"
+
+            resp = await client.post("https://edith.xiaohongshu.com/api/qrcode/userinfo",
+                                      content=body, headers={"Content-Type": "application/json;charset=UTF-8"})
+            resp.raise_for_status()
+            data = resp.json()
+            code_status = data.get("data", {}).get("codeStatus", 0)
+            codes = strat.api_poll_codes
+
+            if str(code_status) == str(codes.get("confirmed")):
+                # 确认 → qrcode/status（同样需要签名）
+                status_sig = await signature_generator.generate_headers(
+                    f"/api/sns/web/v1/login/qrcode/status?qr_id={token}&code={code}",
+                    "", xhs_a1, "GET")
+                status_headers = {}
+                if status_sig:
+                    status_headers.update({k: v for k, v in status_sig.items() if k != "Cookie"})
+                if xhs_a1:
+                    status_headers["Cookie"] = f"a1={xhs_a1}"
+                status_resp = await client.get(
+                    "https://edith.xiaohongshu.com/api/sns/web/v1/login/qrcode/status",
+                    params={"qr_id": token, "code": code}, headers=status_headers)
+                status_resp.raise_for_status()
+                login_info = status_resp.json().get("data", {}).get("login_info", {})
+                cookies = {}
+                for c in client.cookies.jar:
+                    if hasattr(c, "domain"):
+                        cookies[c.name] = c.value
+                cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                return "confirmed", {
+                    "credential": {"cookie": cookie_str,
+                                  "session": login_info.get("session", ""),
+                                  "secure_session": login_info.get("secure_session", "")},
+                    "identity": {"user_id": login_info.get("user_id", "")},
+                }
+            if str(code_status) == str(codes.get("scanned")):
+                return "pending", {"scanned": True}
+            if str(code_status) == str(codes.get("expired")):
+                return "expired", {}
+            return "pending", {}
+
+        if strat.platform == "wechat_mp":
+            # 微信公众号: action=ask 轮询 → action=login 最终登录
+            fingerprint = session._api_state.get("fingerprint", "0dffffa455b5a08f7a5d12448ec05c78")
+            ua = (strat.api_params or {}).get("ua", "Mozilla/5.0 Safari/605.1.15")
+            resp = await client.get(strat.api_poll_url,
+                params={"action": "ask", "fingerprint": fingerprint, "token": "",
+                        "lang": "zh_CN", "f": "json", "ajax": "1"},
+                headers={"User-Agent": ua, "Referer": "https://mp.weixin.qq.com/"})
+            resp.raise_for_status()
+            data = resp.json()
+            status = data.get("status")
+            codes = strat.api_poll_codes
+
+            if status == codes.get("confirmed"):
+                # 扫码成功 → action=login 获取最终凭据
+                login_resp = await client.post(
+                    "https://mp.weixin.qq.com/cgi-bin/bizlogin?action=login",
+                    data={"userlang": "zh_CN", "redirect_url": "", "cookie_forbidden": "0",
+                          "cookie_cleaned": "0", "plugin_used": "0", "login_type": "3",
+                          "fingerprint": fingerprint, "token": "", "lang": "zh_CN",
+                          "f": "json", "ajax": "1"},
+                    headers={"User-Agent": ua, "Content-Type": "application/x-www-form-urlencoded",
+                            "Referer": "https://mp.weixin.qq.com/"})
+                login_resp.raise_for_status()
+                login_data = login_resp.json()
+                redirect_url = login_data.get("redirect_url", "")
+                token_m = re.search(r'token=(\d+)', redirect_url)
+                token = token_m.group(1) if token_m else ""
+                cookies = {}
+                for c in client.cookies.jar:
+                    if hasattr(c, "domain"):
+                        cookies[c.name] = c.value
+                cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                return "confirmed", {
+                    "credential": {"cookie": cookie_str, "token": token},
+                    "identity": {"nickname": "公众号用户"},
+                }
+            if str(status) == str(codes.get("pending")):
+                return "pending", {}
+            if str(status) == str(codes.get("scanned")):
+                return "pending", {"scanned": True}
+            return "pending", {}
+
+        if strat.platform == "xiaohongshu_cp":
+            # 小红书创作者平台：GET qr-code 轮询
+            from platforms.xiaohongshu.signature import signature_generator
+            api_key = session._api_key
+            params = dict(strat.api_params or {})
+            params["qr_code_id"] = api_key
+            import urllib.parse
+            qs = urllib.parse.urlencode(params)
+            sig_headers = await signature_generator.generate_headers(
+                f"/api/cas/customer/web/qr-code?{qs}", "", "", "GET")
+            if sig_headers:
+                resp = await client.get(strat.api_poll_url, params=params, headers=sig_headers)
+            else:
+                resp = await client.get(strat.api_poll_url, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("success"):
+                return "expired", {}
+            status = data.get("data", {}).get("status")
+            codes = strat.api_poll_codes
+
+            if status == codes.get("confirmed"):
+                user_data = data.get("data", {})
+                cookies = {}
+                for c in client.cookies.jar:
+                    if hasattr(c, "domain"):
+                        cookies[c.name] = c.value
+                cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                return "confirmed", {
+                    "credential": {"cookie": cookie_str},
+                    "identity": {"nickname": "小红书创作者",
+                                "user_id": user_data.get("user_id", "")},
+                }
+            if status == codes.get("scanned"):
+                return "pending", {"scanned": True}
+            if status in (codes.get("expired"), 0):
+                return "expired", {"status": status}
+            return "pending", {}
+
+        if strat.platform in ("kuaishou", "kuaishou_front"):
+            # 快手 4 步流程（当前处于步骤2: 轮询扫描状态）
+            token = session._api_key
+            sig = session._api_state.get("qrLoginSignature", "")
+            params = strat.api_params or {}
+
+            # Step 2: 轮询 scanResult（快手是长轮询，设短超时）
+            body = {"qrLoginToken": token, "qrLoginSignature": sig,
+                    "channelType": params.get("channelType", "UNKNOWN"),
+                    "isWebSig4": params.get("isWebSig4", "true")}
+            poll_data = None
+            try:
+                poll_client = httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=5.0),
+                    transport=httpx.AsyncHTTPTransport(retries=0))
+                resp = await poll_client.post(strat.api_poll_url, data=body)
+                await poll_client.aclose()
+                poll_data = resp.json()
+            except Exception:
+                # 超时 = 用户未扫码，返回 pending
+                return "pending", {}
+            result = poll_data.get("result")
+
+            if result == codes.get("confirmed") and poll_data.get("user"):
+                # 扫码成功 → Step 3: acceptResult
+                accept_body = {"qrLoginToken": token, "qrLoginSignature": sig,
+                              "sid": params.get("sid", ""),
+                              "channelType": params.get("channelType", "UNKNOWN"),
+                              "isWebSig4": params.get("isWebSig4", "true")}
+                accept_resp = await client.post(strat.api_accept_url, data=accept_body)
+                accept_resp.raise_for_status()
+                accept_data = accept_resp.json()
+                qr_token = accept_data.get("qrToken", "")
+
+                # Step 4: callback（获取最终凭据）
+                callback_resp = await client.post(strat.api_callback_url, data={"qrToken": qr_token})
+                callback_resp.raise_for_status()
+                cb_data = callback_resp.json()
+
+                # 提取 Cookie 和凭据
+                cookies = {}
+                for c in client.cookies.jar:
+                    if hasattr(c, "domain") and any(d in str(c.domain) for d in strat.cookie_domains):
+                        cookies[c.name] = c.value
+                cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                # 从 callback 响应提取关键字段
+                nick = cb_data.get("userName", "") or cb_data.get("userId", "")
+                nick = str(nick)
+                credential = {"cookie": cookie_str}
+                for k in ("kuaishou.server.webday7_st", "kuaishou.web.cp.api_st", "passToken", "kuaishou.server.webday7.at"):
+                    if k in cb_data:
+                        credential[k] = cb_data[k]
+                return "confirmed", {
+                    "credential": credential,
+                    "identity": {"nickname": nick or f"{strat.platform}用户"},
+                }
+
+            if result == codes.get("expired"):
+                return "expired", {"result": result}
+
+            return "pending", {}
+
+        # 视频号 OAuth 长轮询
+        if strat.platform == "wechat_channels":
+            wx_uuid = session._api_key
+            last = session._api_state.get("last", "")
+            longpoll_url = f"{strat.api_poll_url}?uuid={wx_uuid}"
+            if last:
+                longpoll_url += f"&last={last}"
+
+            try:
+                poll_resp = await client.get(longpoll_url, timeout=httpx.Timeout(35.0))
+            except httpx.TimeoutException:
+                # 长轮询 30s 超时 = 未扫码
+                return "pending", {}
+            except Exception:
+                return "pending", {}
+
+            resp_text = poll_resp.text
+            errcode_m = re.search(r'wx_errcode\s*=\s*(\d+)', resp_text)
+
+            if not errcode_m:
+                return "pending", {}
+
+            errcode = int(errcode_m.group(1))
+
+            if errcode == 405:
+                # 扫码确认成功，获取授权码
+                code_m = re.search(r"""wx_code\s*=\s*['"]([^'"]+)['"]""", resp_text)
+                if not code_m:
+                    return "expired", {"error": "视频号长轮询返回 405 但未含 wx_code"}
+                wx_code = code_m.group(1)
+                redirect_uri = strat.api_params.get("redirect_uri", "")
+                callback_url = f"{redirect_uri}?code={wx_code}&state="
+
+                # callback 页面使用 postMessage 与 parent window 通信来设置 cookie
+                # httpx 无法执行 JS，须用 Playwright 提取
+                wx_cookies: dict[str, str] = {}
+                from app.core.playwright_pool import acquire as _pw_acquire
+                try:
+                    pw = await _pw_acquire()
+                    browser = await pw.chromium.launch(headless=True, args=[
+                        "--no-sandbox", "--no-proxy-server",
+                        "--disable-blink-features=AutomationControlled",
+                    ])
+                    pw_ctx = await browser.new_context(
+                        viewport={"width": 1280, "height": 800},
+                        locale="zh-CN",
+                        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    )
+                    pw_page = await pw_ctx.new_page()
+                    await pw_page.goto(callback_url, wait_until="domcontentloaded", timeout=20000)
+                    await asyncio.sleep(5)
+                    pw_cookies = await pw_ctx.cookies()
+                    for c in pw_cookies:
+                        n, v = c.get("name", ""), c.get("value", "")
+                        if n and v:
+                            wx_cookies[n] = v
+                    await browser.close()
+                except Exception as e:
+                    logger.warning("视频号 Playwright 回调 cookie 提取失败: %s", e)
+
+                wx_cookie_str = "; ".join(f"{k}={v}" for k, v in wx_cookies.items())
+                # 无 sessionid 则不可用：禁止空 cookie 伪 confirmed（OA 会报 Cookie 凭证不完整）
+                if not wx_cookie_str or "sessionid" not in wx_cookie_str:
+                    logger.warning(
+                        "视频号扫码确认但未提取到 sessionid cookie (got=%s keys)",
+                        list(wx_cookies.keys()),
+                    )
+                    return "expired", {
+                        "error": "视频号扫码成功但未获取到 sessionid，请重试或手动粘贴 Cookie",
+                    }
+                return "confirmed", {
+                    "credential": {"cookie": wx_cookie_str},
+                    "identity": {"nickname": "视频号用户"},
+                }
+
+            if errcode == 402:
+                # 已扫码，等待确认 — 更新 last 值
+                last_m = re.search(r"""wx_last\s*=\s*['"]([^'"]+)['"]""", resp_text)
+                if last_m:
+                    session._api_state["last"] = last_m.group(1)
+                return "pending", {"scanned": True}
+
+            if errcode == 403:
+                return "expired", {"errcode": 403}
+
+            return "pending", {}
+
+        # B站标准 API 模式
         resp = await client.get(strat.api_poll_url, params={"qrcode_key": session._api_key})
         resp.raise_for_status()
         data = resp.json()
@@ -347,7 +876,7 @@ class QrLoginManager:
         if poll_code == codes.get("confirmed"):
             cookies = {}
             for cookie in client.cookies.jar:
-                if any(d in cookie.domain for d in strat.cookie_domains):
+                if hasattr(cookie, "domain") and any(d in str(cookie.domain) for d in strat.cookie_domains):
                     cookies[cookie.name] = cookie.value
             cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
             return "confirmed", {
@@ -356,7 +885,6 @@ class QrLoginManager:
                 "nickname": f"{strat.platform}用户",
             }
         if poll_code == codes.get("expired"):
-            # B站 API 返回 code=86038 表示 QR 已过期
             return "expired", {"poll_code": poll_code}
         return "pending", {}
 
@@ -367,8 +895,9 @@ class QrLoginManager:
     async def _create_browser_session(self, strat: QrLoginStrategy) -> QrLoginSession:
         await self._ensure_pw()
 
-        # headless 模式: 默认 True，强 anti-bot 平台可设 use_headless=False
-        headless = getattr(strat, "use_headless", True)
+        # QR 接口是服务端无头能力，禁止任何策略降级为可见浏览器。
+        # 即使旧配置仍写入 use_headless=False，也必须强制无头运行。
+        headless = True
         launch_kwargs: dict = {
             "headless": headless,
             "args": [
@@ -382,6 +911,27 @@ class QrLoginManager:
                 "--start-maximized",
             ],
         }
+        # 所有平台都需要 --no-proxy-server 防止系统代理干扰
+        # 快手额外敏感自动化参数，只保留必要参数
+        if strat.platform in ("kuaishou", "kuaishou_front"):
+            launch_kwargs["args"] = [
+                "--no-sandbox",
+                "--no-proxy-server",
+                "--proxy-server='direct://'",
+                "--proxy-bypass-list=*",
+            ]
+        else:
+            launch_kwargs["args"] = [
+                "--no-sandbox",
+                "--no-proxy-server",
+                "--proxy-server='direct://'",
+                "--proxy-bypass-list=*",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=IsolateOrigins,site-per-process",
+                "--disable-web-security",
+                "--disable-dev-shm-usage",
+                "--disable-infobars",
+            ]
         # 优先从 settings 读 Chrome 路径 (跨平台)
         from app.config import settings
         chrome_bin = settings.CHROME_EXECUTABLE_PATH or ""
@@ -399,37 +949,111 @@ class QrLoginManager:
         page = None
         try:
             browser = await self._playwright.chromium.launch(**launch_kwargs)
-            context = await browser.new_context(
+            context_kwargs = dict(
                 viewport={"width": 1280, "height": 800}, locale="zh-CN",
-                timezone_id="Asia/Shanghai",
-                user_agent=(
+                timezone_id="Asia/Shanghai")
+            # 不覆盖快手的原生 Chrome UA，避免版本指纹不一致触发 201796964。
+            if strat.platform != "kuaishou":
+                context_kwargs["user_agent"] = (
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                ),
-            )
+                )
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
-            # playwright-stealth: 一次性注入全套反检测脚本 (v2.0+ 用 Stealth().apply_stealth_async)
-            try:
-                from playwright_stealth import Stealth
-                await Stealth().apply_stealth_async(context)
-            except Exception:
-                # 老版本兼容
+            # 快手/微信公众号的登录页会将 stealth/ webdriver 补丁判定为非法请求
+            # (201796964 / QR 元素不可见)，因此保留原生无头 Chrome；其他平台使用 stealth。
+            if strat.platform not in ("kuaishou", "kuaishou_front", "wechat_mp"):
                 try:
-                    from playwright_stealth import stealth_async
-                    await stealth_async(page)
+                    from playwright_stealth import Stealth
+                    await Stealth().apply_stealth_async(context)
                 except Exception:
-                    pass
-            # 手动补充几项 (stealth 未覆盖的部分)
-            await page.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN','zh','en']});
-                window.chrome = {runtime: {}, loadTimes: function(){}, csi: function(){}};
-                delete navigator.__proto__.webdriver;
-            """)
+                    try:
+                        from playwright_stealth import stealth_async
+                        await stealth_async(page)
+                    except Exception:
+                        pass
+            qr_base64 = ""
+            qr_method = ""
+            douyin_token = ""
+            # 抖音专用：page.goto 前注册响应监听器捕获 token+qr_url
+            if strat.platform in ("douyin", "douyin_front"):
+                from urllib.parse import urlparse, parse_qs
+                dy_tok_future: asyncio.Future = asyncio.get_event_loop().create_future()
+                dy_tok_handler = None
+
+                async def _dy_capture(resp):
+                    if '/passport/web/get_qrcode/' in resp.url:
+                        try:
+                            j = await resp.json()
+                            d = j.get("data", {})
+                            if d.get("error_code") == 0 and d.get("token"):
+                                dy_tok_future.set_result(d)
+                        except Exception as e:
+                            if not dy_tok_future.done():
+                                dy_tok_future.set_exception(e)
+
+                page.on("response", _dy_capture)
+                dy_tok_handler = _dy_capture
 
             await page.goto(strat.login_url, wait_until="domcontentloaded", timeout=30000)
-            await asyncio.sleep(strat.wait_after_load)
+
+            # 提取 token + qrcode_index_url 生成本地 QR，注入页面内轮询
+            if strat.platform in ("douyin", "douyin_front"):
+                tok = ""
+                try:
+                    api_d = await asyncio.wait_for(dy_tok_future, timeout=8.0)
+                    tok = api_d.get("token", "")
+                    index_url = api_d.get("qrcode_index_url", "")
+                    if index_url:
+                        import qrcode as qrlib
+                        img = qrlib.make(index_url)
+                        buf = io.BytesIO()
+                        img.save(buf, format="PNG")
+                        qr_base64 = base64.b64encode(buf.getvalue()).decode()
+                        qr_method = "douyin_qr_url_generated"
+                        douyin_token = tok
+                except (asyncio.TimeoutError, Exception) as e:
+                    logger.debug("抖音 QR token 获取失败: %s", e)
+                finally:
+                    if dy_tok_handler:
+                        try: page.remove_listener("response", dy_tok_handler)
+                        except: pass
+
+                # 注入自建轮询
+                if tok:
+                    try:
+                        await page.evaluate(f"""
+                            window.__dy_qr_token = '{tok}';
+                            window.__dy_qr_status = 'ready';
+                            window.__dy_qr_poll_started = true;
+                            setInterval(function() {{
+                                var f = new URLSearchParams();
+                                f.append('token', window.__dy_qr_token);
+                                f.append('need_logo', 'false');
+                                f.append('is_new_login', '1');
+                                f.append('is_frontier', 'true');
+                                f.append('next', 'https://creator.douyin.com');
+                                fetch('/passport/web/check_qrconnect/?aid=2906', {{
+                                    method: 'POST', body: f, credentials: 'include'
+                                }}).then(function(r){{return r.json();}})
+                                .then(function(j2){{
+                                    window.__dy_qr_status = (j2.data && j2.data.status) || 'error';
+                                }}).catch(function(){{}});
+                            }}, 3000);
+                        """)
+                        logger.debug("抖音轮询注入成功")
+                    except Exception as e:
+                        logger.debug("抖音轮询注入失败: %s", e)
+
+            # 等待 QR 元素出现（最多等 15s，轮询 dom）
+            for _ in range(15):
+                found = await page.evaluate(
+                    """(sels) => sels.some(s => document.querySelector(s) !== null)""",
+                    strat.qr_selectors[:3],
+                )
+                if found:
+                    break
+                await asyncio.sleep(1)
 
             if strat.pre_click_selector:
                 try:
@@ -440,13 +1064,25 @@ class QrLoginManager:
                 except Exception:
                     pass
 
-            qr_base64, qr_method = await self._capture_qr(page, strat)
+            # 截图全页兜底（抖音 QR 从 canvas 截取）
+            if not qr_base64:
+                try:
+                    qr_base64, qr_method = await self._capture_qr(page, strat)
+                except Exception:
+                    pass
+            if not qr_base64:
+                # 截图整个视口作为最后兜底
+                buf = await page.screenshot(type="png", full_page=False)
+                qr_base64 = base64.b64encode(buf).decode()
+                qr_method = "full_page_fallback"
 
-            return QrLoginSession(
+            session = QrLoginSession(
                 session_id=uuid.uuid4().hex, platform=strat.platform,
                 strategy=strat, qrcode_base64=qr_base64, qr_method=qr_method,
                 _browser=browser, _context=context, _page=page,
             )
+            session._api_key = douyin_token
+            return session
         except Exception:
             # 中途失败：手动清理资源
             if page:
@@ -461,79 +1097,81 @@ class QrLoginManager:
             raise
 
     async def _capture_qr(self, page, strat: QrLoginStrategy) -> tuple[str, str]:
+        import asyncio as _asyncio
         for selector in strat.qr_selectors:
             try:
                 el = page.locator(selector).first
                 if await el.count() > 0:
-                    box = await el.bounding_box()
-                    if box and box["width"] * box["height"] > 2500:
-                        buf = await el.screenshot(type="png")
-                        return base64.b64encode(buf).decode(), f"platform:{selector}"
-            except Exception:
-                continue
-
-        for selector in GENERIC_QR_SELECTORS:
-            try:
-                el = page.locator(selector).first
-                if await el.count() > 0:
-                    box = await el.bounding_box()
-                    if box and box["width"] * box["height"] > 2500:
-                        buf = await el.screenshot(type="png")
-                        return base64.b64encode(buf).decode(), f"generic:{selector}"
-            except Exception:
-                continue
-
-        for tag in ["img", "div", "canvas"]:
-            try:
-                # 跨 frame 查找 (视频号把 QR 放在 iframe 里)
-                candidates = []
-                frames = [page] + list(page.frames)
-                for frame in frames:
-                    els = frame.locator(tag)
                     try:
-                        count = await els.count()
+                        buf = await _asyncio.wait_for(el.screenshot(type="png"), timeout=2.0)
+                        if buf and len(buf) > 500:
+                            return base64.b64encode(buf).decode(), f"platform:{selector}"
                     except Exception:
                         continue
-                    for i in range(min(count, 50)):
-                        el = els.nth(i)
-                        try:
-                            box = await el.bounding_box()
-                        except Exception:
-                            continue
-                        if box and 100 <= box["width"] <= 350 and 100 <= box["height"] <= 350:
-                            # 排除 logo/icon (太扁或太小)
-                            if abs(box["width"] - box["height"]) < 30:  # 接近正方形
-                                candidates.append((box["width"] * box["height"], el, frame, box))
-
-                if candidates:
-                    # 取面积最大的
-                    candidates.sort(key=lambda x: -x[0])
-                    area, el, frame, box = candidates[0]
-                    buf = await el.screenshot(type="png")
-                    return base64.b64encode(buf).decode(), f"largest_{tag}_frame"
             except Exception:
                 continue
-
         buf = await page.screenshot(type="png", full_page=False)
         return base64.b64encode(buf).decode(), "full_page_fallback"
 
+
+
     async def _check_browser_login(self, session: QrLoginSession) -> tuple[str, dict]:
-        """返回值: ("pending" | "confirmed" | "expired", data)"""
+        """返回值: ("pending" | "confirmed" | "expired", data)
+
+        对抖音读取页面内自建轮询的 __dy_qr_status 变量。
+        其他平台依次检查 url_contains → cookie_exists → cookie_name_contains。
+        """
         page = session._page
         strat = session.strategy
 
+        # ── 抖音专用：读取自建轮询结果 ──
+        if strat.platform in ("douyin", "douyin_front"):
+            try:
+                qr_status = await asyncio.wait_for(
+                    page.evaluate("() => window.__dy_qr_status || 'init'"), timeout=5.0)
+                if qr_status == "confirmed":
+                    cred = await self._extract_credential(session)
+                    ident = await self._extract_identity(session)
+                    return "confirmed", {"credential": cred, "identity": ident}
+                if qr_status in ("expired", "error"):
+                    return "expired", {"status": qr_status}
+            except Exception:
+                pass
+
+        # ── URL 检查 ──
         if strat.success_detector == "url_contains":
-            if strat.success_value in page.url:
-                cred = await self._extract_credential(session)
-                ident = await self._extract_identity(session)
-                return "confirmed", {"credential": cred, "identity": ident}
-        elif strat.success_detector == "cookie_exists":
+            try:
+                if strat.success_value in page.url:
+                    cred = await self._extract_credential(session)
+                    ident = await self._extract_identity(session)
+                    return "confirmed", {"credential": cred, "identity": ident}
+            except Exception:
+                pass
+
+        # ── Cookie 检查 ──
+        try:
             cookies = await session._context.cookies()
-            names = [c["name"] for c in cookies]
-            if strat.success_value in names:
-                cred = await self._extract_credential(session)
-                ident = await self._extract_identity(session)
-                return "confirmed", {"credential": cred, "identity": ident}
+            cookie_names = [c["name"] for c in cookies]
+            for target in strat.cookie_name_contains:
+                if any(target in n for n in cookie_names):
+                    cred = await self._extract_credential(session)
+                    ident = await self._extract_identity(session)
+                    return "confirmed", {"credential": cred, "identity": ident}
+        except Exception:
+            pass
+
+        # ── cookie_exists 精确匹配 ──
+        if strat.success_detector == "cookie_exists":
+            try:
+                cookies = await session._context.cookies()
+                names = [c["name"] for c in cookies]
+                if strat.success_value in names:
+                    cred = await self._extract_credential(session)
+                    ident = await self._extract_identity(session)
+                    return "confirmed", {"credential": cred, "identity": ident}
+            except Exception:
+                pass
+
         return "pending", {}
 
     async def _check_scanned(self, session: QrLoginSession) -> bool:
@@ -604,8 +1242,8 @@ class QrLoginManager:
 
     async def _ensure_pw(self):
         if not self._pw_ready:
-            from playwright.async_api import async_playwright
-            self._playwright = await async_playwright().start()
+            from app.core.playwright_pool import acquire
+            self._playwright = await acquire()
             self._pw_ready = True
 
     def _confirmed_response(self, session: QrLoginSession) -> dict:

@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     CIRCUIT_BREAKER_THRESHOLD: int = 5
     CIRCUIT_BREAKER_TIMEOUT: int = 300
 
+    # 微信公众号后台探测会消耗 searchbiz 配额，默认每 12 小时最多探测一次。
+    WECHAT_MP_KEEPALIVE_INTERVAL_SECONDS: int = 43200
+
     # QR 会话管理
     # 200 号场景需要 ≥50。设 0 表示无限制
     QR_MAX_SESSIONS: int = 50
@@ -64,6 +67,9 @@ class Settings(BaseSettings):
     # 防 Host header 攻击 (缓存投毒 / 密码重置链接伪造)
     ALLOWED_HOSTS: str = ""
     ALERT_WEBHOOK_URL: str = ""
+
+    # 抖音外部竞品采集 Cookie（.env 中 DOUYIN_COOKIE，含 sessionid）
+    DOUYIN_COOKIE: str = ""
 
 
 settings = Settings()

@@ -45,3 +45,13 @@ def test_guardian_circuit_broken_blocks():
     allowed, reason = g.check("acc1")
     assert allowed is False
     assert reason == "circuit_broken"
+
+
+def test_sliding_window_wait_after_window():
+    sw = SlidingWindow(max_requests=2, window_seconds=1)
+    assert sw.allow() is True
+    assert sw.allow() is True
+    assert sw.allow() is False
+    import time
+    time.sleep(1.1)
+    assert sw.allow() is True

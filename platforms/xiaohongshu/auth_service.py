@@ -121,13 +121,38 @@ async def check_login_status() -> dict:
 
 
 async def login_by_cookie(cookie_str: str) -> dict:
-    """直接设置 Cookie 登录。
+    """直接设置 Cookie 登录，并尝试探活获取 user_id。
 
     Returns:
         {"logged_in": bool, "nickname": str | None, "user_id": str | None}
     """
-    cookies = _parse_cookie_str(cookie_str)
+    from .session import parse_cookie_str, validate_cookie, missing_cookie_message, probe_self
+
+    missing = validate_cookie(cookie_str)
+    if missing:
+        return {
+            "logged_in": False,
+            "nickname": None,
+            "user_id": None,
+            "error": missing_cookie_message(missing),
+        }
+
+    cookies, _ = parse_cookie_str(cookie_str)
     cookie_manager.save(cookies, cookie_str)
+
+    from app.core.account.registry import get_registry
+    reg = get_registry()
+    for acct in reg.list_by_platform("xiaohongshu"):
+        cred = reg.get_credential(acct["account_id"]) or {}
+        if cred.get("cookie") == cookie_str:
+            self_info = await probe_self(acct["account_id"], cookie_str)
+            if self_info:
+                return {
+                    "logged_in": True,
+                    "nickname": self_info.get("nickname"),
+                    "user_id": self_info.get("user_id"),
+                }
+
     return {"logged_in": True, "nickname": None, "user_id": None}
 
 

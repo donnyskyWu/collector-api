@@ -152,6 +152,11 @@ class VideoListSpecItem(BaseModel):
     cover_url: str = ""
     duration: int = 0
     item_id: str = ""
+    play_count: int = 0
+    like_count: int = 0
+    share_count: int = 0
+    comment_count: int = 0
+    collect_count: int = 0
 
 
 class VideoStatsSpecItem(BaseModel):

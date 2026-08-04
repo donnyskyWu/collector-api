@@ -406,8 +406,13 @@ class SignatureGenerator:
                 result = await self._node.generate_headers(api, data, a1, method)
                 if result:
                     return _build_headers(result)
-                # Node.js 引擎失败 → 永久降级
-                self._node_available = False
+                # Node 子进程可能因热重载/超时损坏：重启后再试一次，避免永久失效
+                if self._node:
+                    await self._node.close()
+                    self._node = NodeJsEngine()
+                result = await self._node.generate_headers(api, data, a1, method)
+                if result:
+                    return _build_headers(result)
 
         # ── 路径 B：Playwright 浏览器执行 JS（降级方案） ──
         if self._playwright is None:
